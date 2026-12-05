@@ -2,6 +2,7 @@
 
 use crate::app::{Composer, Layout, ReviewApp, Row, Sel, Shared, ViewMode};
 use crate::funnel;
+use crate::palette::{self, Tag};
 use crate::theme::{self, FONT_PX, LINE_H, MONO};
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent, MouseButton,
@@ -37,6 +38,29 @@ fn expand_tabs(text: &str) -> (String, Vec<usize>) {
     }
     map[text.len()] = out.len();
     (out, map)
+}
+
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Confusion => "Confusion",
+        Kind::Question => "Question",
+        Kind::Concern => "Concern",
+        Kind::Note => "Note",
+    }
+}
+
+/// A keycap-style hint: `[ ⌘K ]`.
+fn kbd(label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme::border())
+        .text_size(px(10.5))
+        .text_color(theme::dim())
+        .child(label.into())
 }
 
 fn pill(label: impl Into<SharedString>, color: Hsla) -> Div {
@@ -356,6 +380,7 @@ fn thread_card(ix: usize, shared: &Shared, ci: usize, app: &WeakEntity<ReviewApp
     let ac = &shared.comments[ci];
     let c = &ac.comment;
     let resolved = c.status == Status::Resolved;
+    let flashed = shared.flash.as_deref() == Some(c.id.as_str());
     let id = c.id.clone();
     let app = app.clone();
     let agent_author = |a: &revu_core::Author| matches!(a, revu_core::Author::Agent { .. });
@@ -372,9 +397,9 @@ fn thread_card(ix: usize, shared: &Shared, ci: usize, app: &WeakEntity<ReviewApp
         .gap(px(8.))
         .p(px(12.))
         .rounded(px(8.))
-        .bg(theme::raised())
+        .bg(if flashed { theme::raised().blend(theme::accent().opacity(0.14)) } else { theme::raised() })
         .border_1()
-        .border_color(theme::kind_color(c.kind).opacity(0.35))
+        .border_color(if flashed { theme::accent() } else { theme::kind_color(c.kind).opacity(0.35) })
         .when(resolved, |d| d.opacity(0.55))
         .child(
             div()
@@ -571,6 +596,7 @@ impl Render for ReviewApp {
         let diff = self.diff_list(cx);
         div()
             .id("root")
+            .relative()
             .key_context("Review")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| this.on_key(ev, cx)))
@@ -591,6 +617,7 @@ impl Render for ReviewApp {
                     .child(div().flex_1().min_w_0().h_full().child(diff)),
             )
             .child(self.status_bar())
+            .children(self.palette_overlay(cx))
     }
 }
 
@@ -627,6 +654,7 @@ impl ReviewApp {
             .child(div().text_color(theme::rem_fg()).text_size(px(12.)).child(format!("−{dels}")))
             .when(open > 0, |d| d.child(pill(format!("{open} open comments"), theme::kind_color(Kind::Confusion))))
             .child(div().flex_1())
+            .child(self.search_button(cx))
             .child(self.theme_toggle(cx))
             .child(self.layout_toggle(cx))
             .when_some(
@@ -837,6 +865,203 @@ impl ReviewApp {
                     ),
             )
             .child(div().id("sidebar").flex_1().min_h_0().py(px(6.)).overflow_y_scroll().children(rows))
+    }
+
+    fn search_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("open-palette")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::border())
+            .text_size(px(11.5))
+            .text_color(theme::dim())
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme::text()).border_color(theme::faint()))
+            .child("Search\u{2026}")
+            .child(kbd("\u{2318}K"))
+            .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_palette(cx)))
+    }
+
+    /// The ⌘K palette: dimmed backdrop, search box, grouped results.
+    fn palette_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let p = self.palette.as_ref()?;
+        let total = palette::total(&p.sections);
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut flat = 0usize;
+        for section in &p.sections {
+            rows.push(
+                div()
+                    .px(px(20.))
+                    .pt(px(10.))
+                    .pb(px(3.))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::faint())
+                    .child(section.title)
+                    .into_any_element(),
+            );
+            for hit in &section.hits {
+                let ix = flat;
+                flat += 1;
+                let selected = ix == p.selected;
+                let (label, color) = match hit.tag {
+                    Tag::Command => ("Command", theme::dim()),
+                    Tag::Setting => ("Setting", theme::accent()),
+                    Tag::File(status) => ("File", theme::file_status_color(status)),
+                    Tag::Comment(kind) => (kind_label(kind), theme::kind_color(kind)),
+                    Tag::Commit { agent } => ("Commit", if agent { theme::agent() } else { theme::human() }),
+                };
+                // Char positions -> byte ranges, to emphasise the letters that matched.
+                let marks: Vec<_> = {
+                    let idx: Vec<(usize, char)> = hit.title.char_indices().collect();
+                    hit.positions
+                        .iter()
+                        .filter_map(|&c| idx.get(c).map(|&(b, ch)| (b..b + ch.len_utf8(), HighlightStyle {
+                            color: Some(theme::accent()),
+                            font_weight: Some(FontWeight::BOLD),
+                            ..Default::default()
+                        })))
+                        .collect()
+                };
+                rows.push(
+                    div()
+                        .id(("hit", ix))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(32.))
+                        .mx(px(8.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(theme::accent().opacity(0.16)))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+                            if *hovered {
+                                this.palette_select(ix, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.palette_run(ix, cx)))
+                        .child(div().w(px(78.)).flex_none().child(pill(label, color)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(13.))
+                                .child(StyledText::new(hit.title.clone()).with_highlights(marks)),
+                        )
+                        .when(!hit.detail.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(230.))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme::dim())
+                                    .child(hit.detail.clone()),
+                            )
+                        })
+                        .when(hit.active, |d| d.child(div().size(px(7.)).flex_none().rounded_full().bg(theme::accent())))
+                        .when(!hit.shortcut.is_empty(), |d| d.child(kbd(hit.shortcut)))
+                        .into_any_element(),
+                );
+            }
+        }
+        if total == 0 {
+            rows.push(
+                div()
+                    .px(px(20.))
+                    .py(px(24.))
+                    .text_color(theme::dim())
+                    .child(format!("Nothing matches \u{201c}{}\u{201d}", p.query))
+                    .into_any_element(),
+            );
+        }
+
+        let input = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(50.))
+            .px(px(18.))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(div().text_color(theme::accent()).font_weight(FontWeight::BOLD).child("\u{203a}"))
+            .child(if p.query.is_empty() {
+                div().flex_1().text_size(px(14.)).text_color(theme::faint()).child("Search files, comments, commands\u{2026}")
+            } else {
+                div().flex_1().text_size(px(14.)).child(format!("{}\u{258f}", p.query))
+            })
+            .child(kbd("esc"));
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .h(px(30.))
+            .px(px(18.))
+            .border_t_1()
+            .border_color(theme::border())
+            .text_size(px(11.))
+            .text_color(theme::faint())
+            .child("\u{2191}\u{2193} move")
+            .child("\u{21b5} open")
+            .child(div().flex_1())
+            .child("> commands   / files   @ comments   # commits");
+
+        let backdrop = match theme::mode() {
+            theme::Mode::Dark => gpui::hsla(0., 0., 0., 0.50),
+            theme::Mode::Light => gpui::hsla(0.6, 0.2, 0.2, 0.30),
+        };
+        Some(
+            div()
+                .id("palette-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude() // nothing underneath should hover or scroll while this is up
+                .flex()
+                .justify_center()
+                .pt(px(84.))
+                .bg(backdrop)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _w, cx| this.close_palette(cx)))
+                .child(
+                    div()
+                        .id("palette-box")
+                        .w(px(700.))
+                        .max_h(px(640.))
+                        .h_auto()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(12.))
+                        .bg(theme::raised())
+                        .border_1()
+                        .border_color(theme::border())
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                        .child(input)
+                        .child(
+                            div()
+                                .id("palette-results")
+                                .flex_1()
+                                .min_h_0()
+                                .py(px(6.))
+                                .overflow_y_scroll()
+                                .track_scroll(&p.scroll)
+                                .children(rows),
+                        )
+                        .child(footer),
+                ),
+        )
     }
 
     fn status_bar(&self) -> impl IntoElement {

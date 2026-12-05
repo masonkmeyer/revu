@@ -14,3 +14,8 @@ revu-core.workspace = true
 # build needs neither the offline `metal` compiler nor Xcode's Metal Toolchain component.
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 anyhow.workspace = true
+
+[dev-dependencies]
+# Lets tests drive the real view with simulated keystrokes (see `app::tests`).
+gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
+tempfile.workspace = true

@@ -75,6 +75,13 @@ cargo run -p revu-app -- /path/to/repo [--base main] [--head my-branch] [--split
 
 - **Provenance gutter**: a colored bar on every added line, one hue per branch commit. Hover a line and the
   status bar names the commit, who/what wrote it, and when.
+- **⌘K palette**: one search over everything: **comments** (by text, file, author, kind or status:
+  `@confusion`, `@resolved`), **files** (fuzzy, file-name matches rank first), **commits**, and **commands &
+  settings** (theme, layout, fold folders, quit). Arrow keys/`↵` to pick, `esc` to close. Prefix to scope:
+  `>` commands, `/` files, `@` comments, `#` commits. Jumping to a file or comment from inside a single-commit
+  view returns to the whole branch; a comment's card flashes so you can see where you landed. Matching is
+  `revu_core::search` (best-alignment fuzzy match, unit-tested); `app::tests` drives the palette end-to-end
+  with simulated keystrokes.
 - **File tree**: the sidebar shows the full directory structure of the changed files, expanded by default and
   in the same order as the diff pane. Click a directory to fold it (folded ones show how many files they hide),
   click a file to jump to it, or use *Collapse all / Expand all*. Open comments roll up into their parent

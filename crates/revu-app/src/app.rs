@@ -1,7 +1,11 @@
 //! Application state and behaviour. Drawing lives in `view.rs`.
 
+use crate::palette::{self, Cmd, Target};
 use crate::{theme, view};
-use gpui::{AnyElement, Context, FocusHandle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, Window, list, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FocusHandle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, ScrollHandle, Window, list,
+    prelude::*, px,
+};
 use revu_core::comments::Store;
 use revu_core::review::human;
 use revu_core::{
@@ -11,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum ViewMode {
     /// Everything the branch changed.
     Branch,
@@ -69,6 +73,8 @@ pub type SyntaxMap = HashMap<(String, Side), Vec<Vec<SyntaxSpan>>>;
 pub struct Shared {
     pub files: Vec<FileDiff>,
     pub syntax: Rc<SyntaxMap>,
+    /// A comment to draw attention to after jumping to it.
+    pub flash: Option<String>,
     pub rows: Vec<Row>,
     pub origins: HashMap<String, Vec<LineSource>>,
     pub comments: Vec<AgentComment>,
@@ -83,6 +89,15 @@ enum Spot {
     File(usize),
     Hunk(usize, usize),
     Line(usize, usize, usize),
+}
+
+/// The open ⌘K palette.
+pub struct PaletteState {
+    pub query: String,
+    /// Index into the flattened hits across all sections.
+    pub selected: usize,
+    pub sections: Vec<palette::Section>,
+    pub scroll: ScrollHandle,
 }
 
 pub struct ReviewApp {
@@ -106,7 +121,11 @@ pub struct ReviewApp {
     /// Sidebar directories the user has folded. Empty = everything expanded (the default).
     pub collapsed: HashSet<String>,
     /// True until the user picks a theme; then the OS appearance stops overriding them.
-    follow_system: bool,
+    pub follow_system: bool,
+    /// What macOS currently asks for, so "match system" works without a window handle.
+    system_mode: theme::Mode,
+    pub palette: Option<PaletteState>,
+    flash: Option<String>,
     /// What to call the head in the header: the branch name, not the literal `HEAD`.
     pub head_label: String,
 }
@@ -122,7 +141,8 @@ impl ReviewApp {
     ) -> Self {
         // Pinned by flag, else follow macOS. Must be set before any color is computed.
         let follow_system = theme_override.is_none();
-        theme::set_mode(theme_override.unwrap_or_else(|| theme::Mode::from_appearance(window.appearance())));
+        let system_mode = theme::Mode::from_appearance(window.appearance());
+        theme::set_mode(theme_override.unwrap_or(system_mode));
         let colors = review
             .provenance
             .commits
@@ -156,6 +176,7 @@ impl ReviewApp {
             shared: Rc::new(Shared {
                 files: Vec::new(),
                 syntax: Rc::new(HashMap::new()),
+                flash: None,
                 rows: Vec::new(),
                 origins: HashMap::new(),
                 comments: Vec::new(),
@@ -167,6 +188,9 @@ impl ReviewApp {
             focus,
             error: None,
             follow_system,
+            system_mode,
+            palette: None,
+            flash: None,
             collapsed: HashSet::new(),
             head_label,
         };
@@ -176,8 +200,9 @@ impl ReviewApp {
         app.rebuild(false);
 
         cx.observe_window_appearance(window, |this, window, cx| {
+            this.system_mode = theme::Mode::from_appearance(window.appearance());
             if this.follow_system {
-                this.apply_theme(theme::Mode::from_appearance(window.appearance()), cx);
+                this.apply_theme(this.system_mode, cx);
             }
         })
         .detach();
@@ -328,6 +353,7 @@ impl ReviewApp {
         self.shared = Rc::new(Shared {
             files: self.files.clone(),
             syntax: self.syntax.clone(),
+            flash: self.flash.clone(),
             rows,
             origins: self.origins.clone(),
             comments: self.comments.clone(),
@@ -531,6 +557,12 @@ impl ReviewApp {
     pub fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        if m.platform && k.key == "k" {
+            return self.toggle_palette(cx);
+        }
+        if self.palette.is_some() {
+            return self.palette_key(ev, cx);
+        }
         if let Some(c) = &mut self.composer {
             match k.key.as_str() {
                 "escape" => return self.cancel_composer(cx),
@@ -583,6 +615,172 @@ impl ReviewApp {
         }
     }
 
+    // ── ⌘K palette ──────────────────────────────────────────────────────────
+
+    pub fn toggle_palette(&mut self, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(cx);
+        } else {
+            let sections = palette::search(self, "");
+            self.palette = Some(PaletteState { query: String::new(), selected: 0, sections, scroll: ScrollHandle::new() });
+            cx.notify();
+        }
+    }
+
+    pub fn close_palette(&mut self, cx: &mut Context<Self>) {
+        self.palette = None;
+        cx.notify();
+    }
+
+    fn refresh_palette(&mut self) {
+        let Some(query) = self.palette.as_ref().map(|p| p.query.clone()) else { return };
+        let sections = palette::search(self, &query);
+        if let Some(p) = &mut self.palette {
+            p.sections = sections;
+            p.selected = 0;
+            p.scroll.scroll_to_top_of_item(0);
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.palette else { return };
+        let total = palette::total(&p.sections) as isize;
+        if total == 0 {
+            return;
+        }
+        p.selected = (p.selected as isize + delta).rem_euclid(total) as usize;
+        p.scroll.scroll_to_item(palette::child_index(&p.sections, p.selected));
+        cx.notify();
+    }
+
+    /// Hovering a result selects it (no scroll: it's already under the pointer).
+    pub fn palette_select(&mut self, flat: usize, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.palette
+            && p.selected != flat
+        {
+            p.selected = flat;
+            cx.notify();
+        }
+    }
+
+    pub fn palette_run(&mut self, flat: usize, cx: &mut Context<Self>) {
+        let target = self.palette.as_ref().and_then(|p| {
+            let (si, hi) = palette::locate(&p.sections, flat)?;
+            Some(p.sections[si].hits[hi].target.clone())
+        });
+        if let Some(t) = target {
+            self.palette = None;
+            self.run_target(t, cx);
+            cx.notify();
+        }
+    }
+
+    fn palette_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let m = k.modifiers;
+        let selected = self.palette.as_ref().map_or(0, |p| p.selected);
+        match k.key.as_str() {
+            "escape" => return self.close_palette(cx),
+            "enter" => return self.palette_run(selected, cx),
+            "down" => return self.move_selection(1, cx),
+            "up" => return self.move_selection(-1, cx),
+            "n" | "j" if m.control => return self.move_selection(1, cx),
+            "p" | "k" if m.control => return self.move_selection(-1, cx),
+            _ => {}
+        }
+        let Some(p) = &mut self.palette else { return };
+        match k.key.as_str() {
+            "backspace" if m.platform => p.query.clear(),
+            "backspace" if m.alt => {
+                // Delete the last word (and any spaces before it).
+                let trimmed = p.query.trim_end().len();
+                p.query.truncate(p.query[..trimmed].rfind(' ').map_or(0, |i| i + 1));
+            }
+            "backspace" => {
+                p.query.pop();
+            }
+            "v" if m.platform => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    p.query.push_str(&t.replace('\n', " "));
+                }
+            }
+            _ => match &k.key_char {
+                Some(s) if !m.platform && !m.control && s.chars().all(|c| !c.is_control()) => p.query.push_str(s),
+                _ => return,
+            },
+        }
+        self.refresh_palette();
+        cx.notify();
+    }
+
+    fn run_target(&mut self, target: Target, cx: &mut Context<Self>) {
+        match target {
+            Target::File(path) => self.goto_file(&path, cx),
+            Target::Comment(id) => self.goto_comment(&id, cx),
+            Target::Commit(sha) => self.set_mode(ViewMode::Commit(sha), cx),
+            Target::Cmd(c) => match c {
+                Cmd::ThemeSystem => {
+                    self.follow_system = true;
+                    self.apply_theme(self.system_mode, cx);
+                }
+                Cmd::ThemeLight => self.set_theme(theme::Mode::Light, cx),
+                Cmd::ThemeDark => self.set_theme(theme::Mode::Dark, cx),
+                Cmd::LayoutUnified => self.set_layout(Layout::Unified, cx),
+                Cmd::LayoutSplit => self.set_layout(Layout::Split, cx),
+                Cmd::CollapseAll => self.set_all_collapsed(true, cx),
+                Cmd::ExpandAll => self.set_all_collapsed(false, cx),
+                Cmd::AllChanges => self.set_mode(ViewMode::Branch, cx),
+                Cmd::CommentOnSelection => self.start_composer(cx),
+                Cmd::Quit => cx.quit(),
+            },
+        }
+    }
+
+    /// Jump to a file's diff from anywhere (even from inside a single-commit view).
+    pub fn goto_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.set_mode(ViewMode::Branch, cx);
+        // Make sure the sidebar isn't hiding it behind a folded folder.
+        let mut dir = path;
+        while let Some((parent, _)) = dir.rsplit_once('/') {
+            self.collapsed.remove(parent);
+            dir = parent;
+        }
+        if let Some(fi) = self.files.iter().position(|f| f.path() == path) {
+            self.scroll_to_file(fi, cx);
+        }
+    }
+
+    /// Jump to a comment's thread and flash it so you can tell where you landed.
+    pub fn goto_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.set_mode(ViewMode::Branch, cx); // threads only exist in the branch view
+        self.error = None;
+        let target = self.comments.iter().position(|c| c.comment.id == id);
+        self.flash = Some(id.to_string());
+        self.rebuild(true);
+        let row = target.and_then(|ci| self.shared.rows.iter().position(|r| matches!(r, Row::Thread(i) if *i == ci)));
+        let Some(row) = row else {
+            self.flash = None;
+            self.error = Some(format!("comment {id} isn't attached to anything in this diff"));
+            return cx.notify();
+        };
+        // Land a few rows early so the code being discussed shows above its thread.
+        self.list.scroll_to(ListOffset { item_ix: row.saturating_sub(5), offset_in_item: px(0.) });
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(2200)).await;
+            this.update(cx, |t, cx| {
+                if t.flash.as_deref() == Some(id.as_str()) {
+                    t.flash = None;
+                    t.rebuild(true);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn commit_label(&self, sha: &str) -> Option<String> {
         self.review.provenance.get(sha).map(|c| format!("{} {}", c.short, c.summary))
     }
@@ -598,5 +796,165 @@ impl ReviewApp {
         })
         .size_full()
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use revu_core::{Author, Repo};
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mason")
+            .env("GIT_AUTHOR_EMAIL", "m@example.com")
+            .env("GIT_COMMITTER_NAME", "Mason")
+            .env("GIT_COMMITTER_EMAIL", "m@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn write(dir: &Path, name: &str, text: &str) {
+        let p = dir.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// main: docs/guide.md, src/health.rs, src/users.rs
+    /// feat: edits users.rs (+ a comment on it), edits docs/guide.md, adds src/auth.rs
+    fn fixture() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        write(d, "docs/guide.md", "guide\n");
+        write(d, "src/health.rs", "fn ok() {}\n");
+        write(d, "src/users.rs", "fn list() {}\n");
+        git(d, &["add", "."]);
+        git(d, &["commit", "-qm", "base"]);
+        git(d, &["checkout", "-qb", "feat"]);
+        write(d, "src/users.rs", "fn list() -> Vec<u32> {\n    vec![]\n}\n");
+        write(d, "src/auth.rs", "fn login() {}\n");
+        write(d, "docs/guide.md", "guide v2\n");
+        git(d, &["add", "."]);
+        git(d, &["commit", "-qm", "Users API"]);
+        tmp
+    }
+
+    fn open(tmp: &tempfile::TempDir, cx: &mut TestAppContext, theme: theme::Mode) -> gpui::WindowHandle<ReviewApp> {
+        let review = Review::load(Repo::discover(tmp.path()).unwrap(), Some("main"), None, 3).unwrap();
+        let mut store = review.store().unwrap();
+        let author = Author::Human { name: "Mason".into() };
+        store
+            .add(&review.repo, &review.range, "src/users.rs", Side::New, 1, 1, Kind::Confusion, "why a Vec<u32>?".into(), author)
+            .unwrap();
+        store.save().unwrap();
+        cx.add_window(|window, cx| ReviewApp::new(review, store, Layout::Unified, Some(theme), window, cx))
+    }
+
+    fn state(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext) -> (bool, String, Vec<String>) {
+        window
+            .update(cx, |app, _, _| match &app.palette {
+                Some(p) => (
+                    true,
+                    p.query.clone(),
+                    p.sections.iter().flat_map(|s| s.hits.iter().map(|h| h.title.clone())).collect(),
+                ),
+                None => (false, String::new(), Vec::new()),
+            })
+            .unwrap()
+    }
+
+    /// One test, because the theme is process-global: parallel tests would race on it.
+    #[gpui::test]
+    fn palette_end_to_end(cx: &mut TestAppContext) {
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Mode::Light);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        // Short enough that the diff must scroll: a list whose rows all fit clamps back to the top.
+        cx.simulate_resize(gpui::size(px(900.), px(330.)));
+        cx.run_until_parked();
+
+        // ⌘K opens it, with a taste of everything and nothing typed yet.
+        cx.simulate_keystrokes("cmd-k");
+        let (open, query, titles) = state(&window, cx);
+        assert!(open, "cmd-k should open the palette");
+        assert_eq!(query, "");
+        assert!(titles.iter().any(|t| t == "Theme: Dark"), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("why a Vec")), "open comments are offered: {titles:?}");
+
+        // Typing narrows it; the matching setting ranks first.
+        cx.simulate_input("dark");
+        let (_, query, titles) = state(&window, cx);
+        assert_eq!(query, "dark");
+        assert_eq!(titles.first().map(String::as_str), Some("Theme: Dark"), "{titles:?}");
+
+        // Enter runs it: closes the palette and flips the theme.
+        assert_eq!(theme::mode(), theme::Mode::Light);
+        cx.simulate_keystrokes("enter");
+        assert!(!state(&window, cx).0, "enter closes the palette");
+        assert_eq!(theme::mode(), theme::Mode::Dark);
+
+        // Escape closes without doing anything; backspace edits the query.
+        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_input("usrs");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(state(&window, cx).1, "usr");
+        cx.simulate_keystrokes("escape");
+        assert!(!state(&window, cx).0);
+
+        // A file: fuzzy "usr" finds src/users.rs and Enter scrolls its diff into view.
+        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_input("/usr");
+        let (_, _, titles) = state(&window, cx);
+        assert_eq!(titles, ["src/users.rs"], "`/` scopes to files");
+        cx.simulate_keystrokes("enter");
+        window
+            .update(cx, |app, _, _| {
+                let users = app.files.iter().position(|f| f.path() == "src/users.rs").unwrap();
+                let row = app.shared.rows.iter().position(|r| matches!(r, Row::File(i) if *i == users)).unwrap();
+                assert!(row > 0, "users.rs isn't the first file, so this really scrolls");
+                let top = app.list.logical_scroll_top().item_ix;
+                // At the file's row, or earlier if the list clamped to its end.
+                assert!(top > 0 && top <= row, "scrolled to row {top}, file starts at row {row}");
+            })
+            .unwrap();
+
+        // A comment: found by its text, and jumping to it flashes its card.
+        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_input("@confus");
+        let (_, _, titles) = state(&window, cx);
+        assert_eq!(titles.len(), 1, "{titles:?}");
+        cx.simulate_keystrokes("enter");
+        window.update(cx, |app, _, _| assert_eq!(app.flash.as_deref(), Some("c1"))).unwrap();
+
+        // From inside a single-commit view, jumping to a file returns to the whole branch.
+        window
+            .update(cx, |app, _, cx| {
+                let sha = app.review.provenance.commits[0].sha.clone();
+                app.set_mode(ViewMode::Commit(sha), cx);
+                assert_ne!(app.mode, ViewMode::Branch);
+            })
+            .unwrap();
+        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_input("/guide");
+        cx.simulate_keystrokes("enter");
+        window.update(cx, |app, _, _| assert_eq!(app.mode, ViewMode::Branch)).unwrap();
+
+        // Arrow keys wrap around the results; ⌘K toggles it shut again.
+        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_keystrokes("up");
+        let total = window.update(cx, |app, _, _| app.palette.as_ref().map(|p| (p.selected, palette::total(&p.sections)))).unwrap();
+        let (sel, n) = total.unwrap();
+        assert_eq!(sel, n - 1, "up from the first result wraps to the last");
+        cx.simulate_keystrokes("cmd-k");
+        assert!(!state(&window, cx).0);
     }
 }

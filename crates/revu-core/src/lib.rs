@@ -9,6 +9,7 @@ pub mod git;
 pub mod intraline;
 pub mod provenance;
 pub mod review;
+pub mod search;
 pub mod syntax;
 pub mod tree;
 

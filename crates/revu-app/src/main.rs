@@ -1,5 +1,6 @@
 mod app;
 mod funnel;
+mod palette;
 mod theme;
 mod view;
 
