@@ -1,0 +1,112 @@
+# revu
+
+Review a branch — especially one an agent wrote — and tell the agent what confused you.
+
+Three layers, one shared core:
+
+| crate | status | what it is |
+|---|---|---|
+| `revu-core` | done, tested | diff parsing, word-level highlights, line provenance + history, comment store |
+| `revu-cli` → `revu` | done | what your **agent** runs to read/answer your comments |
+| `revu-app` | working, partly verified | the GPUI viewer (see below) |
+
+## Install the CLI
+
+```sh
+cargo install --path crates/revu-cli
+```
+
+## Tell your agent about it
+
+Paste into `AGENTS.md` / `CLAUDE.md`:
+
+```markdown
+## Review comments
+Before finishing work on a branch, run `revu comments --json`. Each open comment is
+something the human found confusing or concerning. Every entry has:
+- `anchor.snippet` / `context` — the code they pointed at
+- `location.state` — `exact`, `moved`, or `outdated` (code changed since the comment)
+- `introduced_by` — which commit(s) wrote those lines
+
+For each: fix the code or answer with `revu comment reply <id> --agent <your-name> -m "…"`.
+Don't resolve comments yourself — the human resolves them.
+A confusion comment usually means the *code* needs to be clearer, not just the reply.
+```
+
+## Commands
+
+```sh
+revu files                              # changed files, +/- counts
+revu log                                # branch commits: human vs agent, surviving lines each
+revu why src/lib.rs:42                  # which commit wrote this line (last)?
+revu history src/lib.rs:10-20           # every commit that shaped it, oldest first
+revu diff [path]                        # branch diff; added lines show commit + H/A in a gutter
+revu diff --commit 9c1afa9              # just one commit's changes
+
+revu comment add src/lib.rs:10-14 -m "why clone here?"      # kinds: confusion|question|concern|note
+revu comment add src/lib.rs:7 --old -m "why was this removed?"
+revu comments [--json] [--status open|resolved|all] [--context N]
+revu comment show c3
+revu comment reply c3 --agent Claude -m "…"
+revu comment resolve c3 [--reopen]
+```
+
+`--base` / `--head` pick the branches (default: origin's default branch → `HEAD`). The diff is taken
+against the **merge base**, like a GitHub PR, so commits landing on `main` later never appear as reverts.
+
+## How "where did this come from" works
+
+`git blame --line-porcelain HEAD ^<merge-base> -- file`: lines whose blame lands on a *boundary*
+commit predate the branch; every other line maps to the exact branch commit that last touched it.
+Commits are tagged `agent` when they carry a `Co-Authored-By:` trailer (or author/email) matching a
+known agent (Claude, Codex, Copilot, Cursor, Aider, …) or a `[bot]` identity.
+
+## Where state lives
+
+`.git/revu/comments/<branch>.json` — inside `.git`, so it never shows in `git status` and can't be
+committed by accident. Each comment stores the anchored text, so if the branch moves the comment is
+re-found (`moved`) or flagged `outdated` instead of silently pointing at the wrong line.
+
+## The viewer (`revu-app`)
+
+```sh
+cargo run -p revu-app -- /path/to/repo [--base main] [--head my-branch] [--split] [--theme light|dark]
+```
+
+- **Provenance gutter**: a colored bar on every added line, one hue per branch commit. Hover a line and the
+  status bar names the commit, who/what wrote it, and when.
+- **File tree**: the sidebar shows the full directory structure of the changed files, expanded by default and
+  in the same order as the diff pane. Click a directory to fold it (folded ones show how many files they hide),
+  click a file to jump to it, or use *Collapse all / Expand all*. Open comments roll up into their parent
+  directories. Logic is `revu_core::tree` (pure, unit-tested).
+- **Commit strip**: one chip per branch commit (you vs. agent, lines contributed). Click to see *just that
+  commit's* diff; click again (or "All changes") to go back.
+- **Syntax highlighting** (tree-sitter): Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, JSON, TOML, YAML,
+  Bash, CSS, HTML. Each file is parsed whole (base and head), so block comments and multi-line strings color
+  correctly even when the diff shows only part of them. Colors live in `theme::syntax` (`crates/revu-app/src/theme.rs`);
+  add a language in `crates/revu-core/src/syntax.rs`. Unknown or huge files (>400KB) just draw plain.
+- **Word-level highlights** inside changed lines, layered over the syntax colors.
+- **Light and dark themes**: starts in your macOS appearance and follows it live; the **Light | Dark**
+  switch in the header (or `t`) pins your choice for that session, and `--theme` pins it at launch. Every color
+  is a function of the mode in `theme.rs`, so tuning a palette is one file. The choice isn't saved between runs.
+- **Unified or split (side-by-side)**: toggle in the header, press `s`, or start with `--split`. Removed lines
+  pair with their replacements, and a **ribbon** across the center gutter joins each removed block to where it
+  landed (red where it leaves, green where it arrives): a 1-line change that became 3 fans out, 3 lines
+  collapsed into 1 narrows, a pure addition fans out of a point. Geometry is `funnel.rs` (unit-tested);
+  the row/chunk bookkeeping is `Hunk::split_rows` in core. old-side comments attach to the left cell, new-side to the right. Toggling
+  keeps you at the same spot in the diff.
+- **Comments**: click a line (shift-click extends), then *Comment* or press `c`. Type, `⌘↵` sends, `esc`
+  cancels, `tab` cycles the type (confusion / question / concern / note). Threads show inline with the
+  agent's replies and which commit wrote the code. Stored exactly where the CLI reads them, and the
+  window re-reads the file every 2s, so an agent's `revu comment reply` appears live.
+
+Not done yet: more languages (Markdown, C/C++, Java, Ruby…), horizontal scrolling for long lines (they're clipped, which bites in split view), a real text field (the composer handles
+typing, backspace, paste and newlines, but has no cursor movement or selection), and keyboard navigation.
+
+### Build notes (macOS)
+
+GPUI needs full **Xcode.app**. `revu-app` enables GPUI's `runtime_shaders` feature, so Metal shaders are
+compiled when the app launches instead of at build time. That means the build works even without
+Xcode's separate *Metal Toolchain* component (`xcodebuild -downloadComponent MetalToolchain`), at the
+cost of a slightly slower start. Until Xcode's license is accepted (`sudo xcodebuild -license accept`)
+every `cargo build` fails at link time with an `xcrun` error.

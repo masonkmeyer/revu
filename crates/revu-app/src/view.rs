@@ -1,0 +1,861 @@
+//! Drawing: rows of the diff list plus the chrome around it.
+
+use crate::app::{Composer, Layout, ReviewApp, Row, Sel, Shared, ViewMode};
+use crate::funnel;
+use crate::theme::{self, FONT_PX, LINE_H, MONO};
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Render, SharedString, Stateful, Styled, StyledText, WeakEntity, Window, combine_highlights, div,
+    prelude::*, px,
+};
+use revu_core::{Funnel, Kind, LineKind, LineSource, Location, Origin, Side, SplitRow, Status};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn ago(ts: i64) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    match (now - ts).max(0) {
+        0..=59 => "just now".into(),
+        d @ 60..=3599 => format!("{}m ago", d / 60),
+        d @ 3600..=86399 => format!("{}h ago", d / 3600),
+        d => format!("{}d ago", d / 86400),
+    }
+}
+
+/// Tabs render unpredictably in a proportional-width layout, so expand them.
+/// Returns the new text and, for every old byte offset, its offset in the new text
+/// (so highlight ranges computed on the original can be remapped).
+fn expand_tabs(text: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(text.len());
+    let mut map = vec![0usize; text.len() + 1];
+    for (i, ch) in text.char_indices() {
+        map[i] = out.len();
+        if ch == '\t' {
+            out.push_str("    ");
+        } else {
+            out.push(ch);
+        }
+    }
+    map[text.len()] = out.len();
+    (out, map)
+}
+
+fn pill(label: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(color.opacity(0.16))
+        .text_color(color)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label.into())
+}
+
+fn button(id: impl Into<gpui::ElementId>, label: &str, color: Hsla) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(9.))
+        .py(px(3.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(color.opacity(0.5))
+        .text_color(color)
+        .text_size(px(11.5))
+        .cursor_pointer()
+        .hover(move |s| s.bg(color.opacity(0.14)))
+        .child(label.to_string())
+}
+
+pub fn render_row(ix: usize, shared: &Shared, sel: Option<&Sel>, composer: Option<&Composer>, app: &WeakEntity<ReviewApp>) -> AnyElement {
+    match &shared.rows[ix] {
+        Row::File(fi) => file_header(shared, *fi),
+        Row::Hunk(fi, hi) => hunk_header(shared, *fi, *hi),
+        Row::Line(fi, hi, li) => line_row(ix, shared, *fi, *hi, *li, sel, app),
+        Row::Split(fi, hi, sr) => split_row(ix, shared, (*fi, *hi), *sr, sel, app),
+        Row::Thread(ci) => thread_card(ix, shared, *ci, app),
+        Row::SelectBar => select_bar(ix, sel, app),
+        Row::Composer => composer_card(ix, composer, app),
+        Row::Empty => div().px(px(16.)).py(px(10.)).text_color(theme::dim()).child("Binary file not shown").into_any_element(),
+    }
+}
+
+fn file_header(shared: &Shared, fi: usize) -> AnyElement {
+    let f = &shared.files[fi];
+    let path = f.path();
+    let (dir, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
+    let open = shared
+        .comments
+        .iter()
+        .filter(|c| c.comment.anchor.path == path && c.comment.status == Status::Open)
+        .count();
+    let letter = match f.status {
+        revu_core::FileStatus::Added => "A",
+        revu_core::FileStatus::Modified => "M",
+        revu_core::FileStatus::Deleted => "D",
+        revu_core::FileStatus::Renamed => "R",
+    };
+    div()
+        .pt(px(14.))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(36.))
+                .px(px(14.))
+                .bg(theme::panel())
+                .border_y_1()
+                .border_color(theme::border())
+                .child(pill(letter, theme::file_status_color(f.status)))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .child(div().text_color(theme::dim()).child(if dir.is_empty() { String::new() } else { format!("{dir}/") }))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name.to_string())),
+                )
+                .child(div().text_color(theme::add_fg()).text_size(px(12.)).child(format!("+{}", f.additions())))
+                .child(div().text_color(theme::rem_fg()).text_size(px(12.)).child(format!("−{}", f.deletions())))
+                .when(open > 0, |d| d.child(pill(format!("{open} open"), theme::kind_color(Kind::Confusion)))),
+        )
+        .into_any_element()
+}
+
+fn hunk_header(shared: &Shared, fi: usize, hi: usize) -> AnyElement {
+    let h = &shared.files[fi].hunks[hi];
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .h(px(24.))
+        .px(px(14.))
+        .bg(theme::hunk_bg())
+        .font_family(MONO)
+        .text_size(px(11.))
+        .text_color(theme::faint())
+        .child(format!("@@ −{} +{}", h.old_start, h.new_start))
+        .when(!h.section.is_empty(), |d| d.child(div().text_color(theme::dim()).child(h.section.clone())))
+        .into_any_element()
+}
+
+/// How a line cell is laid out.
+#[derive(Clone, Copy, PartialEq)]
+enum Cell {
+    /// Full width, both line-number columns.
+    Unified,
+    /// Left half of a split row: old side only.
+    Left,
+    /// Right half of a split row: new side only, with the provenance bar.
+    Right,
+}
+
+fn line_row(ix: usize, shared: &Shared, fi: usize, hi: usize, li: usize, sel: Option<&Sel>, app: &WeakEntity<ReviewApp>) -> AnyElement {
+    let side = if shared.files[fi].hunks[hi].lines[li].kind == LineKind::Removed { Side::Old } else { Side::New };
+    cell(("line", ix), shared, (fi, hi, li), side, Cell::Unified, sel, app).into_any_element()
+}
+
+fn split_row(
+    ix: usize,
+    shared: &Shared,
+    (fi, hi): (usize, usize),
+    sr: SplitRow,
+    sel: Option<&Sel>,
+    app: &WeakEntity<ReviewApp>,
+) -> AnyElement {
+    // A missing side (e.g. a pure addition) is a quiet filler, so the eye reads it as "nothing here".
+    let filler = || div().flex_1().min_w_0().h(px(LINE_H)).bg(theme::panel()).into_any_element();
+    let l = sr.left.map_or_else(filler, |li| cell(("l", ix), shared, (fi, hi, li), Side::Old, Cell::Left, sel, app).into_any_element());
+    let r = sr.right.map_or_else(filler, |li| cell(("r", ix), shared, (fi, hi, li), Side::New, Cell::Right, sel, app).into_any_element());
+    let gutter = div()
+        .w(px(funnel::GUTTER))
+        .h(px(LINE_H))
+        .flex_none()
+        .bg(theme::panel())
+        .when_some(sr.funnel, |d, f| d.child(ribbon(f).size_full()));
+    div().flex().flex_row().w_full().child(l).child(gutter).child(r).into_any_element()
+}
+
+/// This row's slice of the ribbon joining a removed block to its replacement.
+fn ribbon(f: Funnel) -> gpui::Canvas<()> {
+    use gpui::{PathBuilder, canvas, linear_color_stop, linear_gradient, point};
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _cx| {
+            let Some(ys) = funnel::bottom_edge(f, LINE_H) else { return };
+            let n = funnel::SAMPLES;
+            let x = |i: usize| bounds.origin.x + bounds.size.width * (i as f32 / n as f32);
+
+            // Slices from neighbouring rows overlap by half a pixel so no seam shows between them.
+            let top = bounds.origin.y - if f.row > 0 { px(0.5) } else { px(0.) };
+            let low = |y: f32| bounds.origin.y + px(y) + if y >= LINE_H - 0.01 { px(0.5) } else { px(0.) };
+
+            let mut fill = PathBuilder::fill();
+            fill.move_to(point(x(0), top));
+            for i in 1..=n {
+                fill.line_to(point(x(i), top));
+            }
+            for i in (0..=n).rev() {
+                fill.line_to(point(x(i), low(ys[i])));
+            }
+            fill.close();
+
+            // Red where it leaves the removed block, green where it lands: a change shows both.
+            let (paint, edge): (gpui::Background, Hsla) = match (f.left_len > 0, f.right_len > 0) {
+                (true, true) => (
+                    linear_gradient(90., linear_color_stop(theme::ribbon_rem(), 0.), linear_color_stop(theme::ribbon_add(), 1.)),
+                    theme::dim().opacity(0.5),
+                ),
+                (false, _) => (gpui::solid_background(theme::ribbon_add()), theme::add_fg().opacity(0.6)),
+                (_, false) => (gpui::solid_background(theme::ribbon_rem()), theme::rem_fg().opacity(0.6)),
+            };
+            if let Ok(path) = fill.build() {
+                window.paint_path(path, paint);
+            }
+
+            // A crisp line along the curved edge, wherever it runs through the interior of this row.
+            let mut stroke = PathBuilder::stroke(px(1.));
+            let mut pen_down = false;
+            for i in 0..=n {
+                let inside = ys[i] > 0.05 && ys[i] < LINE_H - 0.05;
+                let boundary_step = i > 0 && (ys[i] - ys[i - 1]).abs() > 0.05;
+                if inside || (pen_down && boundary_step) {
+                    let p = point(x(i), bounds.origin.y + px(ys[i]));
+                    if pen_down { stroke.line_to(p) } else { stroke.move_to(p); pen_down = true }
+                }
+            }
+            if pen_down && let Ok(path) = stroke.build() {
+                window.paint_path(path, edge);
+            }
+        },
+    )
+}
+
+fn cell(
+    id: (&'static str, usize),
+    shared: &Shared,
+    (fi, hi, li): (usize, usize, usize),
+    side: Side,
+    layout: Cell,
+    sel: Option<&Sel>,
+    app: &WeakEntity<ReviewApp>,
+) -> Stateful<Div> {
+    let f = &shared.files[fi];
+    let l = &f.hunks[hi].lines[li];
+    let no = if side == Side::Old { l.old_lineno } else { l.new_lineno }.unwrap_or(0);
+    let path = f.path().to_string();
+
+    let selected = sel.is_some_and(|s| s.path == path && s.side == side && (s.range().0..=s.range().1).contains(&no));
+
+    // Provenance: which commit wrote this added line?
+    let source = if l.kind == LineKind::Added {
+        match &shared.mode {
+            ViewMode::Commit(sha) => shared.colors.get(sha).map(|c| (*c, shared.commits.get(sha).cloned())),
+            ViewMode::Branch => match shared.origins.get(&path).and_then(|o| o.get(no as usize - 1)) {
+                Some(LineSource::Branch { sha }) => shared.colors.get(sha).map(|c| (*c, shared.commits.get(sha).cloned())),
+                Some(LineSource::PreExisting { .. }) => Some((theme::moved(), None)),
+                None => None,
+            },
+        }
+    } else {
+        None
+    };
+
+    let (bg, hl_bg, sign, sign_fg) = match l.kind {
+        LineKind::Added => (theme::add_bg(), theme::add_hl(), "+", theme::add_fg()),
+        LineKind::Removed => (theme::rem_bg(), theme::rem_hl(), "\u{2212}", theme::rem_fg()),
+        LineKind::Context => (theme::bg(), theme::bg(), " ", theme::faint()),
+    };
+    let bg = if selected { bg.blend(theme::select_bg()) } else { bg };
+
+    let (text, map) = expand_tabs(&l.text);
+    // Two independent layers: syntax sets the text color, the word-diff sets a background.
+    // `combine_highlights` merges them wherever they overlap.
+    let syntax_runs: Vec<_> = no
+        .checked_sub(1)
+        .and_then(|n| shared.syntax.get(&(path.clone(), side))?.get(n as usize))
+        .map(|spans| {
+            spans
+                .iter()
+                .filter(|s| (s.end as usize) < map.len()) // file and diff disagree (e.g. CRLF)? draw plain
+                .map(|s| {
+                    let style = HighlightStyle {
+                        color: Some(theme::syntax(s.token)),
+                        font_style: (s.token == revu_core::Token::Comment).then_some(FontStyle::Italic),
+                        ..Default::default()
+                    };
+                    (map[s.start as usize]..map[s.end as usize], style)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let diff_runs: Vec<_> = l
+        .highlights
+        .iter()
+        .map(|&(a, b)| (map[a as usize]..map[b as usize], HighlightStyle { background_color: Some(hl_bg), ..Default::default() }))
+        .collect();
+    let styled = StyledText::new(text).with_highlights(combine_highlights(syntax_runs, diff_runs));
+
+    let hover_text = match (&source, l.kind) {
+        (Some((_, Some(c))), _) => {
+            format!("line {no}  \u{b7}  {} {}  \u{b7}  {}  \u{b7}  {}", c.short, c.summary, c.origin.label(), ago(c.time))
+        }
+        (Some((_, None)), _) => format!("line {no}  \u{b7}  moved or copied from code that existed before this branch"),
+        (None, LineKind::Removed) => format!("line {no}  \u{b7}  removed from the base"),
+        (None, _) => format!("line {no}  \u{b7}  unchanged"),
+    };
+
+    let (a, b) = (app.clone(), app.clone());
+    let click_path = path.clone();
+    let row = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .h(px(LINE_H))
+        .bg(bg)
+        .font_family(MONO)
+        .text_size(px(FONT_PX))
+        .cursor_pointer()
+        .on_hover(move |hovered, _w, cx| {
+            if *hovered {
+                let t = hover_text.clone();
+                a.update(cx, |this, cx| this.set_hover(Some(t), cx)).ok();
+            }
+        })
+        .on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
+            let (p, shift) = (click_path.clone(), ev.modifiers.shift);
+            b.update(cx, |this, cx| this.click_line(p, side, no, shift, cx)).ok();
+        });
+    // Halves share the row equally and clip; a unified row spans it.
+    let row = if layout == Cell::Unified { row.w_full() } else { row.flex_1().min_w_0().overflow_hidden() };
+
+    let bar = div().w(px(4.)).h_full().flex_none().bg(source.map_or(gpui::transparent_black(), |(c, _)| c));
+    let numbers = match layout {
+        Cell::Unified => div().flex().flex_none().child(num_cell(l.old_lineno, selected)).child(num_cell(l.new_lineno, selected)),
+        Cell::Left => div().flex().flex_none().child(num_cell(l.old_lineno, selected)),
+        Cell::Right => div().flex().flex_none().child(num_cell(l.new_lineno, selected)),
+    };
+    row.when(layout != Cell::Left, |d| d.child(bar))
+        .when(layout == Cell::Left, |d| d.child(div().w(px(4.)).flex_none())) // keep text aligned with the right half
+        .child(numbers)
+        .child(div().w(px(18.)).flex_none().text_color(sign_fg).child(sign))
+        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(styled))
+}
+
+fn num_cell(n: Option<u32>, selected: bool) -> Div {
+    div()
+        .w(px(46.))
+        .flex_none()
+        .pr(px(8.))
+        .text_right()
+        .text_color(if selected { theme::text() } else { theme::faint() })
+        .child(n.map_or(String::new(), |n| n.to_string()))
+}
+
+fn thread_card(ix: usize, shared: &Shared, ci: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
+    let ac = &shared.comments[ci];
+    let c = &ac.comment;
+    let resolved = c.status == Status::Resolved;
+    let id = c.id.clone();
+    let app = app.clone();
+    let agent_author = |a: &revu_core::Author| matches!(a, revu_core::Author::Agent { .. });
+
+    let location_tag = match ac.location {
+        Location::Outdated => Some(("code changed since this comment", theme::rem_fg())),
+        Location::Moved { .. } => Some(("moved", theme::dim())),
+        Location::Exact { .. } => None,
+    };
+
+    let card = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(theme::raised())
+        .border_1()
+        .border_color(theme::kind_color(c.kind).opacity(0.35))
+        .when(resolved, |d| d.opacity(0.55))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(pill(format!("{:?}", c.kind).to_uppercase(), theme::kind_color(c.kind)))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if agent_author(&c.author) { theme::agent() } else { theme::text() })
+                        .child(c.author.label()),
+                )
+                .child(div().text_color(theme::dim()).text_size(px(11.5)).child(ago(c.created_at)))
+                .when_some(location_tag, |d, (t, col)| d.child(pill(t, col)))
+                .child(div().flex_1())
+                .child(
+                    button(("resolve", ix), if resolved { "Reopen" } else { "Resolve" }, theme::dim()).on_click(
+                        move |_ev: &ClickEvent, _w, cx| {
+                            let id = id.clone();
+                            app.update(cx, |this, cx| this.toggle_resolved(&id, cx)).ok();
+                        },
+                    ),
+                ),
+        )
+        .child(div().text_color(theme::text()).child(c.body.clone()))
+        .children(c.replies.iter().map(|r| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .pl(px(10.))
+                .border_l_2()
+                .border_color(if agent_author(&r.author) { theme::agent().opacity(0.6) } else { theme::border() })
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .text_size(px(11.5))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if agent_author(&r.author) { theme::agent() } else { theme::text() })
+                                .child(r.author.label()),
+                        )
+                        .child(div().text_color(theme::dim()).child(ago(r.created_at))),
+                )
+                .child(div().child(r.body.clone()))
+        }))
+        .when(matches!(ac.location, Location::Outdated), |d| {
+            d.child(
+                div()
+                    .p(px(8.))
+                    .rounded(px(4.))
+                    .bg(theme::bg())
+                    .font_family(MONO)
+                    .text_size(px(11.5))
+                    .text_color(theme::dim())
+                    .children(c.anchor.snippet.iter().map(|l| div().whitespace_nowrap().child(l.clone()))),
+            )
+        })
+        .when(!ac.introduced_by.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(11.))
+                    .text_color(theme::dim())
+                    .child("introduced by")
+                    .children(ac.introduced_by.iter().map(|ci| {
+                        let col = shared.colors.get(&ci.sha).copied().unwrap_or(theme::dim());
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(div().size(px(8.)).rounded_full().bg(col))
+                            .child(div().font_family(MONO).text_color(col).child(ci.short.clone()))
+                            .child(div().text_color(theme::text()).child(ci.summary.clone()))
+                            .child(pill(
+                                match &ci.origin {
+                                    Origin::Human => "you".to_string(),
+                                    Origin::Agent { name } => name.clone(),
+                                },
+                                if matches!(ci.origin, Origin::Agent { .. }) { theme::agent() } else { theme::human() },
+                            ))
+                    })),
+            )
+        });
+
+    div().w_full().pl(px(72.)).pr(px(20.)).py(px(8.)).bg(theme::bg()).child(card).into_any_element()
+}
+
+fn select_bar(ix: usize, sel: Option<&Sel>, app: &WeakEntity<ReviewApp>) -> AnyElement {
+    let Some(sel) = sel else { return div().into_any_element() };
+    let (s, e) = sel.range();
+    let label = if s == e { format!("line {s}") } else { format!("lines {s}–{e}") };
+    let app = app.clone();
+    div()
+        .w_full()
+        .pl(px(72.))
+        .py(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .bg(theme::bg())
+        .child(button(("comment", ix), &format!("Comment on {label}"), theme::accent()).on_click(
+            move |_ev: &ClickEvent, _w, cx| {
+                app.update(cx, |this, cx| this.start_composer(cx)).ok();
+            },
+        ))
+        .child(div().text_size(px(11.)).text_color(theme::faint()).child("or press c  ·  shift-click extends"))
+        .into_any_element()
+}
+
+fn composer_card(ix: usize, composer: Option<&Composer>, app: &WeakEntity<ReviewApp>) -> AnyElement {
+    let Some(c) = composer else { return div().into_any_element() };
+    let (s, e) = c.sel.range();
+    let label = if s == e { format!("line {s}") } else { format!("lines {s}–{e}") };
+    let (cancel_app, send_app) = (app.clone(), app.clone());
+
+    let kinds = [Kind::Confusion, Kind::Question, Kind::Concern, Kind::Note].into_iter().enumerate().map(|(i, k)| {
+        let on = k == c.kind;
+        let col = theme::kind_color(k);
+        let app = app.clone();
+        div()
+            .id(("kind", ix * 8 + i))
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_size(px(11.5))
+            .when(on, |d| d.bg(col.opacity(0.2)).text_color(col).border_1().border_color(col.opacity(0.6)))
+            .when(!on, |d| d.text_color(theme::dim()).border_1().border_color(theme::border()))
+            .child(format!("{k:?}"))
+            .on_click(move |_ev: &ClickEvent, _w, cx| {
+                app.update(cx, |this, cx| this.set_kind(k, cx)).ok();
+            })
+    });
+
+    let body: AnyElement = if c.text.is_empty() {
+        div().text_color(theme::faint()).child("What's confusing here? Your agent will read this…").into_any_element()
+    } else {
+        div().child(format!("{}▏", c.text)).into_any_element()
+    };
+
+    div()
+        .w_full()
+        .pl(px(72.))
+        .pr(px(20.))
+        .py(px(8.))
+        .bg(theme::bg())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(theme::raised())
+                .border_1()
+                .border_color(theme::accent().opacity(0.6))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().text_color(theme::dim()).text_size(px(11.5)).child(format!("New comment on {label}")))
+                        .child(div().flex_1())
+                        .children(kinds),
+                )
+                .child(div().min_h(px(64.)).p(px(8.)).rounded(px(5.)).bg(theme::bg()).child(body))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().text_size(px(11.)).text_color(theme::faint()).child("⌘↵ send  ·  esc cancel  ·  tab changes type"))
+                        .child(div().flex_1())
+                        .child(button(("cancel", ix), "Cancel", theme::dim()).on_click(move |_ev: &ClickEvent, _w, cx| {
+                            cancel_app.update(cx, |this, cx| this.cancel_composer(cx)).ok();
+                        }))
+                        .child(button(("send", ix), "Comment", theme::accent()).on_click(move |_ev: &ClickEvent, _w, cx| {
+                            send_app.update(cx, |this, cx| this.submit_composer(cx)).ok();
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+impl Render for ReviewApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let diff = self.diff_list(cx);
+        div()
+            .id("root")
+            .key_context("Review")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| this.on_key(ev, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::bg())
+            .text_color(theme::text())
+            .text_size(px(13.))
+            .child(self.header_bar(cx))
+            .child(self.commit_strip(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.sidebar(cx))
+                    .child(div().flex_1().min_w_0().h_full().child(diff)),
+            )
+            .child(self.status_bar())
+    }
+}
+
+impl ReviewApp {
+    fn header_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let r = &self.review.range;
+        let adds: usize = self.files.iter().map(|f| f.additions()).sum();
+        let dels: usize = self.files.iter().map(|f| f.deletions()).sum();
+        let open = self.open_count();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .h(px(44.))
+            .px(px(16.))
+            .pl(px(100.)) // clear the traffic lights
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(div().font_weight(FontWeight::BOLD).text_color(theme::accent()).child("revu"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .child(div().text_color(theme::text()).child(self.head_label.clone()))
+                    .child(div().text_color(theme::faint()).child("←"))
+                    .child(div().text_color(theme::dim()).child(r.base_ref.clone())),
+            )
+            .child(div().text_color(theme::dim()).text_size(px(12.)).child(if self.files.len() == 1 { "1 file".to_string() } else { format!("{} files", self.files.len()) }))
+            .child(div().text_color(theme::add_fg()).text_size(px(12.)).child(format!("+{adds}")))
+            .child(div().text_color(theme::rem_fg()).text_size(px(12.)).child(format!("−{dels}")))
+            .when(open > 0, |d| d.child(pill(format!("{open} open comments"), theme::kind_color(Kind::Confusion))))
+            .child(div().flex_1())
+            .child(self.theme_toggle(cx))
+            .child(self.layout_toggle(cx))
+            .when_some(
+                match &self.mode {
+                    ViewMode::Commit(sha) => self.commit_label(sha),
+                    ViewMode::Branch => None,
+                },
+                |d, label| {
+                    d.child(div().text_color(theme::dim()).text_size(px(12.)).child(format!("viewing {label}"))).child(
+                        button("back", "← All changes", theme::accent()).on_click(cx.listener(
+                            |this, _ev: &ClickEvent, _w, cx| this.set_mode(ViewMode::Branch, cx),
+                        )),
+                    )
+                },
+            )
+    }
+
+    /// A pill-shaped two-way switch: `[ A | B ]`, the active side tinted.
+    fn segmented<A: IntoElement, B: IntoElement>(a: A, b: B) -> Div {
+        div()
+            .flex()
+            .overflow_hidden()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::border())
+            .child(a)
+            .child(b)
+    }
+
+    fn segment(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+        div()
+            .id(id)
+            .px(px(10.))
+            .py(px(3.))
+            .text_size(px(11.5))
+            .cursor_pointer()
+            .when(on, |d| d.bg(theme::accent().opacity(0.18)).text_color(theme::accent()))
+            .when(!on, |d| d.text_color(theme::dim()).hover(|s| s.text_color(theme::text())))
+            .child(label)
+    }
+
+    fn layout_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pick = |id, label, which: Layout, cx: &mut Context<Self>| {
+            Self::segment(id, label, self.layout == which)
+                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_layout(which, cx)))
+        };
+        Self::segmented(pick("layout-unified", "Unified", Layout::Unified, cx), pick("layout-split", "Split", Layout::Split, cx))
+    }
+
+    fn theme_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pick = |id, label, which: theme::Mode, cx: &mut Context<Self>| {
+            Self::segment(id, label, theme::mode() == which)
+                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_theme(which, cx)))
+        };
+        Self::segmented(pick("theme-light", "Light", theme::Mode::Light, cx), pick("theme-dark", "Dark", theme::Mode::Dark, cx))
+    }
+
+    /// One chip per branch commit, colored to match its gutter bars.
+    fn commit_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chips = self.commit_lines.iter().enumerate().map(|(i, (c, n))| {
+            let col = self.colors.get(&c.sha).copied().unwrap_or(theme::dim());
+            let active = self.mode == ViewMode::Commit(c.sha.clone());
+            let sha = c.sha.clone();
+            let agent = matches!(c.origin, Origin::Agent { .. });
+            div()
+                .id(("chip", i))
+                .flex_none()
+                .w(px(210.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(6.))
+                .bg(if active { col.opacity(0.14) } else { theme::raised() })
+                .border_1()
+                .border_color(if active { col.opacity(0.9) } else { theme::border() })
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::raised().blend(theme::hover_wash())))
+                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
+                    let mode = if this.mode == ViewMode::Commit(sha.clone()) {
+                        ViewMode::Branch
+                    } else {
+                        ViewMode::Commit(sha.clone())
+                    };
+                    this.set_mode(mode, cx);
+                }))
+                .child(div().h(px(3.)).w_full().bg(col))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().font_family(MONO).text_size(px(11.)).text_color(col).child(c.short.clone()))
+                                .child(pill(
+                                    match &c.origin {
+                                        Origin::Human => "you".to_string(),
+                                        Origin::Agent { name } => name.clone(),
+                                    },
+                                    if agent { theme::agent() } else { theme::human() },
+                                ))
+                                .child(div().flex_1())
+                                .child(div().text_size(px(11.)).text_color(theme::dim()).child(format!("+{n}"))),
+                        )
+                        .child(div().truncate().text_size(px(12.)).child(c.summary.clone())),
+                )
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(8.))
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .id("strip")
+                    .flex()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .children(chips),
+            )
+    }
+
+    /// The changed files as a real directory tree, expanded by default.
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use revu_core::tree::{self, TreeRow};
+        let paths: Vec<&str> = self.files.iter().map(|f| f.path()).collect();
+        let rows = tree::flatten(&paths, &self.collapsed).into_iter().enumerate().map(|(ix, row)| match row {
+            TreeRow::Dir { path, name, depth, files, expanded } => {
+                let open = self.comments_under(&path);
+                let toggle_path = path.clone();
+                div()
+                    .id(("dir", ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .pl(px(10. + depth as f32 * 14.))
+                    .pr(px(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.toggle_dir(&toggle_path, cx)))
+                    .child(div().w(px(12.)).flex_none().font_family(MONO).text_size(px(12.)).text_color(theme::dim()).child(if expanded { "\u{25be}" } else { "\u{25b8}" }))
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).text_color(theme::dim()).child(name))
+                    // Folded directories say how much they're hiding.
+                    .when(!expanded, |d| d.child(div().text_size(px(11.)).text_color(theme::faint()).child(files.to_string())))
+                    .when(open > 0, |d| d.child(pill(open.to_string(), theme::kind_color(Kind::Confusion))))
+            }
+            TreeRow::File { index, name, depth } => {
+                let f = &self.files[index];
+                let open = self.comments_in(f.path());
+                div()
+                    .id(("file", ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    // +18 (chevron 12 + gap 6) lines file names up under their directory's *name*.
+                    .pl(px(10. + depth as f32 * 14. + 18.))
+                    .pr(px(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.scroll_to_file(index, cx)))
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(theme::file_status_color(f.status)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).child(name))
+                    .when(open > 0, |d| d.child(pill(open.to_string(), theme::kind_color(Kind::Confusion))))
+            }
+        });
+
+        let all_open = self.collapsed.is_empty();
+        div()
+            .w(px(280.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::panel())
+            .border_r_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(30.))
+                    .px(px(12.))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(div().flex_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme::faint()).child(format!("CHANGED FILES  \u{b7}  {}", self.files.len())))
+                    .child(
+                        div()
+                            .id("fold-all")
+                            .text_size(px(11.))
+                            .text_color(theme::dim())
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme::accent()))
+                            .child(if all_open { "Collapse all" } else { "Expand all" })
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_all_collapsed(all_open, cx))),
+                    ),
+            )
+            .child(div().id("sidebar").flex_1().min_h_0().py(px(6.)).overflow_y_scroll().children(rows))
+    }
+
+    fn status_bar(&self) -> impl IntoElement {
+        let (text, color) = match (&self.error, &self.hover) {
+            (Some(e), _) => (e.clone(), theme::rem_fg()),
+            (None, Some(h)) => (h.clone(), theme::dim()),
+            _ => ("hover a line to see which commit wrote it".to_string(), theme::faint()),
+        };
+        div()
+            .flex()
+            .items_center()
+            .h(px(26.))
+            .px(px(14.))
+            .bg(theme::panel())
+            .border_t_1()
+            .border_color(theme::border())
+            .font_family(MONO)
+            .text_size(px(11.))
+            .text_color(color)
+            .child(text)
+    }
+}

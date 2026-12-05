@@ -1,0 +1,175 @@
+use revu_core::*;
+use std::path::Path;
+use std::process::Command;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Mason")
+        .env("GIT_AUTHOR_EMAIL", "mason@example.com")
+        .env("GIT_COMMITTER_NAME", "Mason")
+        .env("GIT_COMMITTER_EMAIL", "mason@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn write(dir: &Path, name: &str, text: &str) {
+    std::fs::write(dir.join(name), text).unwrap();
+}
+
+/// main:  lib.rs = [a, b, c]
+/// feat:  c1 (human)  inserts `human_line` after a
+///        c2 (agent)  appends `agent_line`, rewrites b -> B
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    repo: Repo,
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    git(d, &["init", "-q", "-b", "main"]);
+    write(d, "lib.rs", "a\nb\nc\n");
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "base"]);
+
+    git(d, &["checkout", "-qb", "feat"]);
+    write(d, "lib.rs", "a\nhuman_line\nb\nc\n");
+    git(d, &["commit", "-qam", "human change"]);
+
+    write(d, "lib.rs", "a\nhuman_line\nB\nc\nagent_line\n");
+    write(d, "new.rs", "fn new() {}\n");
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "agent change\n\nCo-Authored-By: Claude <noreply@anthropic.com>"]);
+
+    let repo = Repo::discover(d).unwrap();
+    Fixture { _tmp: tmp, repo }
+}
+
+#[test]
+fn diff_is_against_merge_base_even_if_main_moves() {
+    let f = fixture();
+    // main advances after the fork; that must NOT appear as a revert in the diff.
+    git(f.repo.root(), &["checkout", "-q", "main"]);
+    write(f.repo.root(), "other.rs", "x\n");
+    git(f.repo.root(), &["add", "."]);
+    git(f.repo.root(), &["commit", "-qm", "main moves on"]);
+    git(f.repo.root(), &["checkout", "-q", "feat"]);
+
+    let r = Review::load(f.repo.clone(), None, None, 3).unwrap();
+    let paths: Vec<_> = r.files.iter().map(|f| f.path()).collect();
+    assert_eq!(paths, ["lib.rs", "new.rs"]);
+    assert_eq!(r.provenance.commits.len(), 2);
+    assert_eq!(r.provenance.commits[1].origin, Origin::Agent { name: "Claude".into() });
+    assert_eq!(r.provenance.commits[0].origin, Origin::Human);
+}
+
+#[test]
+fn provenance_attributes_each_line_to_its_commit() {
+    let f = fixture();
+    let r = Review::load(f.repo.clone(), Some("main"), None, 3).unwrap();
+    let sha = |i: usize| r.provenance.commits[i].sha.clone();
+
+    let o = r.origins("lib.rs").unwrap();
+    assert_eq!(o.len(), 5);
+    assert!(matches!(o[0], LineSource::PreExisting { .. }), "a predates the branch");
+    assert_eq!(o[1], LineSource::Branch { sha: sha(0) }, "human_line -> commit 1");
+    assert_eq!(o[2], LineSource::Branch { sha: sha(1) }, "B rewrote b -> commit 2");
+    assert!(matches!(o[3], LineSource::PreExisting { .. }), "c predates the branch");
+    assert_eq!(o[4], LineSource::Branch { sha: sha(1) });
+
+    let e = r.explain("lib.rs", 3).unwrap();
+    assert!(e.changed_in_branch);
+    assert_eq!(e.commit.unwrap().summary, "agent change");
+    assert!(!r.explain("lib.rs", 1).unwrap().changed_in_branch);
+
+    let by = r.lines_by_commit().unwrap();
+    // c1: human_line (1). c2: B, agent_line, + new.rs's line (3).
+    assert_eq!(by.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 3]);
+}
+
+#[test]
+fn comments_persist_relocate_and_export_with_provenance() {
+    let f = fixture();
+    let r = Review::load(f.repo.clone(), Some("main"), None, 3).unwrap();
+
+    let mut store = r.store().unwrap();
+    store
+        .add(&r.repo, &r.range, "lib.rs", Side::New, 3, 3, Kind::Confusion, "why capital B?".into(), review::human(&r.repo))
+        .unwrap();
+    assert!(store.add(&r.repo, &r.range, "lib.rs", Side::New, 99, 99, Kind::Note, "x".into(), review::human(&r.repo)).is_err());
+    store.reply("c1", Author::Agent { name: "Claude".into() }, "it's a constant".into()).unwrap();
+    store.save().unwrap();
+
+    // Reload from disk: state survived, and git status stays clean (stored under .git).
+    let store = r.store().unwrap();
+    assert_eq!(store.comments.len(), 1);
+    assert_eq!(store.comments[0].replies.len(), 1);
+    let status = f.repo.git(["status", "--porcelain"]).unwrap();
+    assert!(status.trim().is_empty(), "review state leaked into worktree: {status}");
+
+    let ex = r.export_comments(&store, Some(Status::Open), 1);
+    assert_eq!(ex.len(), 1);
+    assert_eq!(ex[0].location, Location::Exact { start_line: 3, end_line: 3 });
+    assert_eq!(ex[0].introduced_by.len(), 1);
+    assert_eq!(ex[0].introduced_by[0].summary, "agent change");
+    assert_eq!(ex[0].context.iter().map(|c| c.line).collect::<Vec<_>>(), [2, 3, 4]);
+    assert_eq!(ex[0].context.iter().filter(|c| c.in_range).count(), 1);
+
+    // Branch moves: a new commit prepends a line, shifting everything down.
+    write(f.repo.root(), "lib.rs", "TOP\na\nhuman_line\nB\nc\nagent_line\n");
+    git(f.repo.root(), &["commit", "-qam", "prepend"]);
+    let r2 = Review::load(f.repo.clone(), Some("main"), None, 3).unwrap();
+    let store = r2.store().unwrap();
+    assert_eq!(store.locate(&r2.repo, &r2.range, &store.comments[0]), Location::Moved { start_line: 4, end_line: 4 });
+
+    // Code rewritten entirely: outdated, and the agent export says so.
+    write(f.repo.root(), "lib.rs", "TOP\na\nhuman_line\nrewritten\nc\nagent_line\n");
+    git(f.repo.root(), &["commit", "-qam", "rewrite"]);
+    let r3 = Review::load(f.repo.clone(), Some("main"), None, 3).unwrap();
+    let store = r3.store().unwrap();
+    assert_eq!(store.locate(&r3.repo, &r3.range, &store.comments[0]), Location::Outdated);
+}
+
+#[test]
+fn history_commit_diff_and_word_highlights() {
+    let f = fixture();
+    let d = f.repo.root();
+    // Two more commits keep editing the same line: human_line -> human_line(1, 2) -> human_line(1, 3)
+    write(d, "lib.rs", "a\nhuman_line(1, 2)\nB\nc\nagent_line\n");
+    git(d, &["commit", "-qam", "give it args"]);
+    write(d, "lib.rs", "a\nhuman_line(1, 3)\nB\nc\nagent_line\n");
+    git(d, &["commit", "-qam", "fix arg"]);
+
+    let r = Review::load(f.repo.clone(), Some("main"), None, 3).unwrap();
+    let summaries = |v: Vec<CommitInfo>| v.into_iter().map(|c| c.summary).collect::<Vec<_>>();
+
+    // Blame only knows the last toucher; history knows the whole story, oldest first.
+    assert_eq!(r.explain("lib.rs", 2).unwrap().commit.unwrap().summary, "fix arg");
+    assert_eq!(summaries(r.history("lib.rs", 2, 2).unwrap()), ["human change", "give it args", "fix arg"]);
+    // `B` was only ever touched by the agent commit (the line merely *moved* in c1).
+    assert_eq!(summaries(r.history("lib.rs", 3, 3).unwrap()), ["agent change"]);
+    assert!(r.history("lib.rs", 1, 99).is_err());
+
+    // A single commit's diff, addressed by sha prefix.
+    let last = &r.provenance.commits.last().unwrap().sha;
+    let (c, files) = r.commit_diff(&last[..8], 3).unwrap();
+    assert_eq!(c.summary, "fix arg");
+    assert_eq!(files.len(), 1);
+    let lines = &files[0].hunks[0].lines;
+    let rem = lines.iter().find(|l| l.kind == LineKind::Removed).unwrap();
+    let add = lines.iter().find(|l| l.kind == LineKind::Added).unwrap();
+    let cut = |l: &DiffLine| l.highlights.iter().map(|&(a, b)| l.text[a as usize..b as usize].to_string()).collect::<Vec<_>>();
+    assert_eq!(cut(rem), ["2"]);
+    assert_eq!(cut(add), ["3"]);
+    assert!(r.commit_diff("zzzz", 3).is_err());
+    assert!(r.commit_diff("ab", 3).is_err());
+
+    // The full-branch diff has no removed twin for human_line, so no highlight noise.
+    let lib = r.file("lib.rs").unwrap();
+    assert!(lib.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Added).all(|l| l.highlights.is_empty()));
+}

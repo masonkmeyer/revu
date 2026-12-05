@@ -1,0 +1,16 @@
+[package]
+name = "revu-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "revu-app"
+path = "src/main.rs"
+
+[dependencies]
+revu-core.workspace = true
+# runtime_shaders: compile Metal shaders at launch instead of build time, so the
+# build needs neither the offline `metal` compiler nor Xcode's Metal Toolchain component.
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+anyhow.workspace = true

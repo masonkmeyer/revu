@@ -1,0 +1,74 @@
+mod app;
+mod funnel;
+mod theme;
+mod view;
+
+use anyhow::{Context as _, Result};
+use gpui::{
+    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px,
+    size,
+};
+use revu_core::{Repo, Review};
+
+actions!(revu, [Quit]);
+
+fn usage() -> ! {
+    eprintln!("usage: revu-app [REPO_DIR] [--base REF] [--head REF] [--split] [--theme light|dark]");
+    std::process::exit(2)
+}
+
+fn main() -> Result<()> {
+    let (mut dir, mut base, mut head) = (".".to_string(), None, None);
+    let mut layout = app::Layout::Unified;
+    let mut theme_override = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--base" => base = Some(args.next().unwrap_or_else(|| usage())),
+            "--head" => head = Some(args.next().unwrap_or_else(|| usage())),
+            "--split" => layout = app::Layout::Split,
+            "--theme" => {
+                theme_override = Some(match args.next().as_deref() {
+                    Some("light") => theme::Mode::Light,
+                    Some("dark") => theme::Mode::Dark,
+                    _ => usage(),
+                })
+            }
+            "-h" | "--help" => usage(),
+            _ => dir = a,
+        }
+    }
+
+    // Load before opening a window so errors land in the terminal, not a blank window.
+    let repo = Repo::discover(&dir)?;
+    let review = Review::load(repo, base.as_deref(), head.as_deref(), 3)?;
+    let store = review.store().context("couldn't open the comment store")?;
+
+    Application::new().run(move |cx: &mut App| {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1380.), px(880.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("revu".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(16.), px(14.))),
+                }),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| app::ReviewApp::new(review, store, layout, theme_override, window, cx)),
+        )
+        .unwrap();
+        cx.activate(true);
+    });
+    Ok(())
+}
