@@ -219,3 +219,40 @@ fn revealed_context_matches_both_versions_of_the_file() {
     let past_deletion = h.lines.iter().find(|l| l.new_lineno == Some(40)).unwrap();
     assert_eq!((past_deletion.old_lineno, past_deletion.text.as_str()), (Some(41), "line 41"));
 }
+
+#[test]
+fn tour_round_trip_validation_and_staleness() {
+    let f = fixture();
+    let review = Review::load(f.repo.clone(), Some("main"), None, 3).unwrap();
+    let mut tour: Tour = serde_json::from_str(r###"{
+        "title":"How this branch works", "body":"## Overview\nA small change.",
+        "stops":[{"title":"The new behavior", "body":"**Why** it changed.",
+        "path":"lib.rs", "side":"new", "start_line":2, "end_line":3}]
+    }"###).unwrap();
+    assert_eq!(Tour::load(&review.repo, &review.range).unwrap(), None);
+    tour.save(&review).unwrap();
+    assert_eq!(Tour::load(&review.repo, &review.range).unwrap(), Some(tour.clone()));
+    assert!(!tour.is_stale(&review.range));
+    let original = tour.clone();
+    for (path, start, end) in [("../outside", 1, 1), ("lib.rs", 0, 1), ("lib.rs", 3, 2), ("lib.rs", 1, 999)] {
+        tour.stops[0].path = path.into();
+        tour.stops[0].start_line = start;
+        tour.stops[0].end_line = end;
+        assert!(tour.save(&review).is_err());
+        assert_eq!(Tour::load(&review.repo, &review.range).unwrap(), Some(original.clone()), "failed imports preserve the previous tour");
+    }
+    tour = original.clone();
+    tour.stops[0].side = Side::Old;
+    tour.stops[0].start_line = 2;
+    tour.stops[0].end_line = 3;
+    tour.save(&review).unwrap();
+    write(f.repo.root(), "lib.rs", "a\nchanged again\n");
+    git(f.repo.root(), &["commit", "-qam", "later"]);
+    let later = f.repo.resolve_range(Some("main"), None).unwrap();
+    assert!(tour.is_stale(&later));
+    let later_review = Review::load(f.repo.clone(), Some("main"), None, 3).unwrap();
+    assert!(tour.save(&later_review).is_err(), "cannot relabel an older tour");
+    assert_ne!(Tour::path(&f.repo, &later).unwrap(), {
+        let mut range = later.clone(); range.head_ref = "feat/other".into(); Tour::path(&f.repo, &range).unwrap()
+    });
+}

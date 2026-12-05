@@ -13,6 +13,7 @@ pub mod search;
 pub mod settings;
 pub mod syntax;
 pub mod tree;
+pub mod tour;
 
 pub use comments::{Author, Comment, Kind, Location, Side, Status, Store};
 pub use diff::{DiffLine, FileDiff, FileStatus, Funnel, Grow, Hunk, LineKind, SplitRow};
@@ -21,3 +22,4 @@ pub use provenance::{CommitInfo, LineSource, Origin, Provenance};
 pub use review::{AgentComment, Explanation, Review};
 pub use settings::{LayoutPref, Settings};
 pub use syntax::{Span as SyntaxSpan, Token};
+pub use tour::{Tour, TourStop};

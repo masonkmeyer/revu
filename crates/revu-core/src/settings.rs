@@ -31,6 +31,8 @@ pub struct Settings {
     pub ignore: Vec<String>,
     /// Draw ignored files anyway (tagged, so you can tell).
     pub show_ignored: bool,
+    /// Instructions an agent retrieves with `revu tour prompt`.
+    pub tour_prompt: String,
 }
 
 impl Default for Settings {
@@ -40,6 +42,7 @@ impl Default for Settings {
             layout: LayoutPref::Unified,
             ignore: DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(),
             show_ignored: false,
+            tour_prompt: crate::tour::DEFAULT_PROMPT.into(),
         }
     }
 }
@@ -290,7 +293,7 @@ mod tests {
         let (fresh, warning) = Settings::load(&path);
         assert_eq!((fresh, warning), (Settings::default(), None), "no file yet is not an error");
 
-        let s = Settings { theme: "nord".into(), layout: LayoutPref::Split, ignore: vec!["*.snap".into()], show_ignored: true };
+        let s = Settings { theme: "nord".into(), layout: LayoutPref::Split, ignore: vec!["*.snap".into()], show_ignored: true, tour_prompt: "Custom tour instructions".into() };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), (s, None));
         assert!(!path.with_extension("json.tmp").exists(), "temp file is renamed away");

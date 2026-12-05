@@ -70,6 +70,7 @@ pub struct Launch {
 pub struct SettingsState {
     /// The ignore pattern being typed.
     pub draft: String,
+    pub editing_prompt: bool,
     pub scroll: ScrollHandle,
 }
 
@@ -174,6 +175,13 @@ pub struct ReviewApp {
     pub settings: Settings,
     settings_path: Option<PathBuf>,
     pub settings_ui: Option<SettingsState>,
+    pub tour: Option<revu_core::Tour>,
+    pub tour_error: Option<String>,
+    pub tour_open: bool,
+    pub tour_page: usize,
+    pub tour_stale: bool,
+    pub tour_content: Vec<crate::tour::Markdown>,
+    pub tour_scroll: ScrollHandle,
     /// `files` as git produced them, before any context was revealed.
     base_files: Vec<FileDiff>,
     /// Head-side lines of each file in view (keyed by path), so hidden context can be shown.
@@ -241,6 +249,13 @@ impl ReviewApp {
             settings,
             settings_path,
             settings_ui: None,
+            tour: None,
+            tour_error: None,
+            tour_open: false,
+            tour_page: 0,
+            tour_stale: false,
+            tour_content: Vec::new(),
+            tour_scroll: ScrollHandle::new(),
             base_files: Vec::new(),
             text: HashMap::new(),
             expanded: HashSet::new(),
@@ -276,6 +291,7 @@ impl ReviewApp {
         };
         app.refresh_commit_lines();
         app.reload_comments();
+        app.reload_tour();
         app.apply_filter();
 
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -436,6 +452,7 @@ impl ReviewApp {
     }
 
     fn refresh_from_disk(&mut self, cx: &mut Context<Self>) {
+        if self.reload_tour() { cx.notify(); }
         let Ok(fresh) = self.review.store() else { return };
         if fresh.comments != self.store.comments {
             self.store = fresh;
@@ -443,6 +460,76 @@ impl ReviewApp {
             self.rebuild(true);
             cx.notify();
         }
+    }
+
+    fn reload_tour(&mut self) -> bool {
+        let old_error = self.tour_error.clone();
+        let old_stale = self.tour_stale;
+        match revu_core::Tour::load(&self.review.repo, &self.review.range) {
+            Ok(tour) => {
+                self.tour_error = None;
+                self.tour_stale = tour.as_ref().is_some_and(|t| {
+                    t.is_stale(&self.review.range) || self.review.repo
+                        .resolve_range(Some(&self.review.range.base_ref), Some(&self.review.range.head_ref))
+                        .map_or(true, |r| t.is_stale(&r))
+                });
+                if tour != self.tour {
+                    self.tour_content = tour.as_ref().map_or_else(Vec::new, |t| {
+                        std::iter::once(&t.body).chain(t.stops.iter().map(|s| &s.body)).map(|s| crate::tour::Markdown::parse(s)).collect()
+                    });
+                    self.tour = tour;
+                    self.tour_page = 0;
+                    self.tour_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    return true;
+                }
+            }
+            Err(e) => self.tour_error = Some(format!("Couldn't load tour: {e:#}")),
+        }
+        old_error != self.tour_error || old_stale != self.tour_stale
+    }
+
+    pub fn toggle_tour(&mut self, cx: &mut Context<Self>) {
+        self.reload_tour();
+        self.tour_open = !self.tour_open;
+        cx.notify();
+    }
+
+    pub fn tour_goto(&mut self, page: usize, cx: &mut Context<Self>) {
+        if self.composer.is_some() {
+            self.error = Some("Send or cancel your comment before changing tour stops".into());
+            return cx.notify();
+        }
+        let Some(tour) = &self.tour else { return };
+        self.tour_page = page.min(tour.stops.len());
+        self.tour_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        // Stale line numbers must never look like current anchors.
+        if self.tour_stale || self.tour_error.is_some() || self.tour_page == 0 { return cx.notify(); }
+        let stop = tour.stops[self.tour_page - 1].clone();
+        self.set_mode(ViewMode::Branch, cx);
+        let target = self.review.files.iter().find(|f| match stop.side {
+            Side::Old => f.old_path.as_deref() == Some(stop.path.as_str()),
+            Side::New => f.new_path.as_deref() == Some(stop.path.as_str()),
+        }).map(|f| f.path().to_string());
+        let Some(path) = target else { return cx.notify(); };
+        if self.hides(&path) { self.set_show_ignored(true, cx); }
+        self.goto_file(&path, cx);
+        let Some(fi) = self.files.iter().position(|f| f.path() == path) else { return cx.notify(); };
+        if let Some(text) = self.text.get(&path) {
+            self.files[fi].reveal_all(text);
+            self.expanded.insert(path.clone());
+        }
+        self.sel = Some(Sel { path, side: stop.side, anchor: stop.start_line, head: stop.end_line });
+        self.rebuild(true);
+        let row = self.shared.rows.iter().position(|row| {
+            let line = match row {
+                Row::Line(f, h, l) if *f == fi => Some(&self.files[*f].hunks[*h].lines[*l]),
+                Row::Split(f, h, sr) if *f == fi => match stop.side { Side::Old => sr.left, Side::New => sr.right }.map(|l| &self.files[*f].hunks[*h].lines[l]),
+                _ => None,
+            };
+            line.is_some_and(|l| match stop.side { Side::Old => l.old_lineno, Side::New => l.new_lineno } == Some(stop.start_line))
+        });
+        if let Some(row) = row { self.list.scroll_to(ListOffset { item_ix: row.saturating_sub(3), offset_in_item: px(0.) }); }
+        cx.notify();
     }
 
     /// Recompute the flat row list. `keep_scroll` preserves the viewport
@@ -862,7 +949,7 @@ impl ReviewApp {
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.palette = None;
         if self.settings_ui.is_none() {
-            self.settings_ui = Some(SettingsState { draft: String::new(), scroll: ScrollHandle::new() });
+            self.settings_ui = Some(SettingsState { draft: String::new(), editing_prompt: false, scroll: ScrollHandle::new() });
         }
         cx.notify();
     }
@@ -918,10 +1005,33 @@ impl ReviewApp {
         self.ignore_changed(cx);
     }
 
+    pub fn reset_tour_prompt(&mut self, cx: &mut Context<Self>) {
+        self.settings.tour_prompt = revu_core::tour::DEFAULT_PROMPT.into();
+        self.persist();
+        cx.notify();
+    }
+
     fn settings_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
         let Some(ui) = &mut self.settings_ui else { return };
+        if ui.editing_prompt {
+            match k.key.as_str() {
+                "escape" => ui.editing_prompt = false,
+                "enter" => self.settings.tour_prompt.push('\n'),
+                "backspace" if m.platform => self.settings.tour_prompt.clear(),
+                "backspace" => { self.settings.tour_prompt.pop(); }
+                "v" if m.platform => {
+                    if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) { self.settings.tour_prompt.push_str(&t); }
+                }
+                _ => match &k.key_char {
+                    Some(s) if !m.platform && !m.control => self.settings.tour_prompt.push_str(s),
+                    _ => return,
+                },
+            }
+            self.persist();
+            return cx.notify();
+        }
         match k.key.as_str() {
             // First Esc abandons what you were typing; the next closes the screen.
             "escape" if ui.draft.is_empty() => return self.close_settings(cx),
@@ -1210,6 +1320,64 @@ mod tests {
     fn one_window_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[gpui::test]
+    fn tour_end_to_end(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Preset::Dark);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        window.update(cx, |app, _, cx| {
+            app.toggle_tour(cx);
+            assert!(app.tour_open);
+            assert!(app.tour.is_none());
+            let mut tour = revu_core::Tour {
+                title: "Users API".into(), body: "## How it works".into(), head_sha: String::new(), merge_base: String::new(),
+                stops: vec![revu_core::TourStop {
+                    title: "Return users".into(), body: "The list is now typed.".into(),
+                    path: "src/users.rs".into(), side: Side::New, start_line: 2, end_line: 3,
+                }],
+            };
+            tour.save(&app.review).unwrap();
+            app.refresh_from_disk(cx);
+            assert_eq!(app.tour.as_ref().unwrap().title, "Users API");
+            app.settings.add_ignore("src/");
+            app.ignore_changed(cx);
+            assert!(app.hides("src/users.rs"));
+            app.set_mode(ViewMode::Commit(app.review.range.head_sha.clone()), cx);
+            app.tour_goto(1, cx);
+            assert_eq!(app.mode, ViewMode::Branch);
+            assert!(!app.hides("src/users.rs"));
+            assert_eq!(app.sel.as_ref().unwrap().range(), (2, 3));
+            assert_eq!(app.sel.as_ref().unwrap().path, "src/users.rs");
+            app.set_layout(Layout::Split, cx);
+            app.tour_goto(1, cx);
+            assert_eq!(app.sel.as_ref().unwrap().range(), (2, 3));
+            // Reimported tours replace the panel's content live and return to the overview.
+            tour.title = "Updated tour".into();
+            tour.save(&app.review).unwrap();
+            app.refresh_from_disk(cx);
+            assert_eq!(app.tour_page, 0);
+            assert_eq!(app.tour.as_ref().unwrap().title, "Updated tour");
+            git(tmp.path(), &["commit", "--allow-empty", "-qm", "advance head"]);
+            app.refresh_from_disk(cx);
+            assert!(app.tour_stale);
+            app.sel = None;
+            app.tour_goto(1, cx);
+            assert!(app.sel.is_none(), "stale tour must not select current code");
+            app.open_settings(cx);
+            app.settings_ui.as_mut().unwrap().editing_prompt = true;
+        }).unwrap();
+        cx.simulate_keystrokes("cmd-backspace");
+        cx.simulate_input("Explain the architecture");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("Include a diagram");
+        window.update(cx, |app, _, cx| {
+            assert_eq!(app.settings.tour_prompt, "Explain the architecture\nInclude a diagram");
+            app.reset_tour_prompt(cx);
+            assert_eq!(app.settings.tour_prompt, revu_core::tour::DEFAULT_PROMPT);
+        }).unwrap();
     }
 
     #[gpui::test]

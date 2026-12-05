@@ -135,3 +135,50 @@ compiled when the app launches instead of at build time. That means the build wo
 Xcode's separate *Metal Toolchain* component (`xcodebuild -downloadComponent MetalToolchain`), at the
 cost of a slightly slower start. Until Xcode's license is accepted (`sudo xcodebuild -license accept`)
 every `cargo build` fails at link time with an `xcrun` error.
+
+## Agent-authored change tours
+
+Ask your agent to run `revu tour prompt`, follow the instructions, and import the
+result with `revu tour import tour.json` (or `revu tour import -` for stdin).
+Use the same `-C`, `--base`, and `--head` options as the review. Generation happens
+in your agent; revu needs no model credentials. `revu tour show` exports the saved JSON.
+
+The viewer's **Tour** button opens an overview and ordered stops beside the diff.
+Previous/next or the overview's stop list navigates the tour. Each stop jumps to and
+selects its code range, revealing context and ignored files when needed. Markdown
+headings, emphasis, lists, quotes, code blocks, and tables render natively; fenced
+`mermaid` blocks render diagrams locally. Invalid diagrams show an error and their
+source. HTML is inert, remote images are not fetched, and link destinations display
+as text.
+
+In **Settings → Tour prompt**, click the prompt to edit or paste a replacement.
+Enter adds a line, ⌘backspace clears, and Escape finishes editing. Changes save
+immediately to the same settings file the CLI reads. **Reset prompt** restores the
+built-in instructions. `revu tour prompt` also works outside a Git repository.
+
+Tours use this JSON format (paths and line numbers must exist in the reviewed diff):
+
+````json
+{
+  "title": "Make sign-in explicit",
+  "body": "## Overview\nSeparate validation from session creation.\n\n```mermaid\nflowchart LR\n Input --> Validate --> Session\n```",
+  "stops": [
+    {
+      "title": "Validate before creating a session",
+      "body": "Explain **why** the behavior changed and what to review.",
+      "path": "src/auth.rs",
+      "side": "new",
+      "start_line": 10,
+      "end_line": 20
+    }
+  ]
+}
+````
+
+Use `side: "old"` for merge-base lines, including removed code; `"new"` uses head
+lines. For renames, use the path on that side. Imports validate every stop before
+replacing the previous tour and stamp the head and merge-base commits. Stored tours
+live under `.git/revu/tours/`, keyed by branch, and appear in the open viewer within
+2 seconds. A commit mismatch displays a warning and disables code jumps. Reopen the
+viewer after branch changes and regenerate older tours. Tour files are local review
+state and are not committed.

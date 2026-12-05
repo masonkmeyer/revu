@@ -716,7 +716,8 @@ impl Render for ReviewApp {
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar(cx))
-                    .child(div().flex_1().min_w_0().h_full().child(diff)),
+                    .child(div().flex_1().min_w_0().h_full().child(diff))
+                    .children(self.tour_panel(cx)),
             )
             .child(self.status_bar())
             .children(self.palette_overlay(cx))
@@ -725,6 +726,43 @@ impl Render for ReviewApp {
 }
 
 impl ReviewApp {
+    fn tour_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.tour_open { return None; }
+        let mut panel = div().w(px(410.)).flex_none().h_full().flex().flex_col()
+            .border_l_1().border_color(theme::border()).bg(theme::panel())
+            .child(div().p(px(16.)).font_weight(FontWeight::BOLD).child("Change tour"));
+        if let Some(error) = &self.tour_error {
+            panel = panel.child(div().p(px(16.)).text_color(theme::rem_fg()).child(error.clone()));
+        }
+        let Some(tour) = &self.tour else {
+            return Some(panel.child(div().p(px(16.)).flex().flex_col().gap(px(12.))
+                .child("Ask your agent to create a tour of this branch.")
+                .child(div().font_family(MONO).child("revu tour prompt"))
+                .child("The agent imports its tour with revu tour import <file.json>. It appears here automatically. Customize the prompt in Settings.")));
+        };
+        let page = self.tour_page;
+        let stop = page.checked_sub(1).and_then(|i| tour.stops.get(i));
+        let title = stop.map_or(&tour.title, |s| &s.title);
+        panel = panel
+            .when(self.tour_stale, |d| d.child(div().p(px(12.)).text_color(theme::rem_fg())
+                .child("Tour and review commits differ. Reopen the viewer after branch changes; ask your agent to regenerate older tours. Code jumps are disabled.")))
+            .child(div().px(px(16.)).pb(px(12.)).flex().items_center().gap(px(8.))
+                .child(button("tour-prev", "←", theme::accent()).on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(page.saturating_sub(1), cx))))
+                .child(div().flex_1().child(if page == 0 { format!("Overview · {} stops", tour.stops.len()) } else { format!("Stop {page} of {}", tour.stops.len()) }))
+                .child(button("tour-next", "→", theme::accent()).on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(page + 1, cx)))))
+            .child(div().id("tour-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.tour_scroll)
+                .p(px(16.)).flex().flex_col().gap(px(16.))
+                .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).child(title.clone()))
+                .children(stop.map(|s| div().text_color(theme::accent()).font_family(MONO).text_size(px(11.))
+                    .child(format!("{}:{}-{} ({:?})", s.path, s.start_line, s.end_line, s.side))))
+                .children(self.tour_content.get(page).map(|m| m.render()))
+                .children((page == 0).then(|| div().flex().flex_col().gap(px(8.)).children(tour.stops.iter().enumerate().map(|(i, s)| {
+                    button(("tour-stop", i), &format!("{}. {}", i + 1, s.title), theme::accent())
+                        .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(i + 1, cx)))
+                })))));
+        Some(panel)
+    }
+
     fn header_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let r = &self.review.range;
         let adds: usize = self.files.iter().map(|f| f.additions()).sum();
@@ -760,6 +798,8 @@ impl ReviewApp {
             .child(div().flex_1())
             .child(self.search_button(cx))
             .child(self.settings_button(cx))
+            .child(button("toggle-tour", if self.tour_open { "Close tour" } else { "Tour" }, theme::accent())
+                .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_tour(cx))))
             .child(self.theme_toggle(cx))
             .child(self.layout_toggle(cx))
             .when_some(
@@ -1169,6 +1209,11 @@ impl ReviewApp {
 
         let draft_empty = ui.draft.trim().is_empty();
         let input = div()
+            .id("ignore-pattern-input")
+            .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
+                if let Some(ui) = &mut this.settings_ui { ui.editing_prompt = false; }
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -1211,6 +1256,21 @@ impl ReviewApp {
             .flex_col()
             .gap(px(26.))
             .p(px(22.))
+            .child(div().flex().flex_col().gap(px(10.))
+                .child(heading("TOUR PROMPT", "Your agent reads this with `revu tour prompt`. Click to edit; changes save automatically."))
+                .child(div().id("tour-prompt-input").p(px(10.)).rounded(px(6.)).bg(theme::bg()).border_1()
+                    .h(px(180.)).overflow_y_scroll()
+                    .border_color(if ui.editing_prompt { theme::accent() } else { theme::border() })
+                    .font_family(MONO).text_size(px(11.)).cursor_text()
+                    .child(format!("{}{}", s.tour_prompt, if ui.editing_prompt { "▏" } else { "" }))
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
+                        if let Some(ui) = &mut this.settings_ui { ui.editing_prompt = true; }
+                        cx.notify();
+                    })))
+                .child(div().text_size(px(11.)).text_color(theme::dim()).child("⌘V paste · ⌘backspace clear · esc finish editing"))
+                .child(button("reset-tour-prompt", "Reset prompt", theme::dim()).on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
+                    this.reset_tour_prompt(cx);
+                }))))
             .child(
                 div()
                     .flex()

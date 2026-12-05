@@ -2,6 +2,7 @@ mod app;
 mod funnel;
 mod palette;
 mod theme;
+mod tour;
 mod view;
 
 use anyhow::{Context as _, Result};

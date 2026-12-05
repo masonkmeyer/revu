@@ -29,6 +29,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Read the generation prompt, import an agent-authored tour, or export it.
+    Tour {
+        #[command(subcommand)]
+        cmd: TourCmd,
+    },
     /// List changed files with line counts.
     Files {
         #[arg(long)]
@@ -70,6 +75,16 @@ enum Cmd {
     /// Review comments. With no subcommand, lists open comments.
     #[command(alias = "comments")]
     Comment(CommentArgs),
+}
+
+#[derive(Subcommand)]
+enum TourCmd {
+    /// Print the saved tour prompt (works outside a repository).
+    Prompt,
+    /// Validate and replace this branch's tour. Use - to read JSON from stdin.
+    Import { file: PathBuf },
+    /// Print this branch's tour as JSON.
+    Show,
 }
 
 #[derive(clap::Args)]
@@ -172,10 +187,38 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(&cli.cmd, Cmd::Tour { cmd: TourCmd::Prompt }) {
+        let (settings, warning) = Settings::default_path().as_deref().map_or((Settings::default(), None), Settings::load);
+        if let Some(warning) = warning { eprintln!("revu: {warning}"); }
+        print!("{}", settings.tour_prompt);
+        return Ok(());
+    }
     let repo = Repo::discover(&cli.dir)?;
     let (base, head) = (cli.base.as_deref(), cli.head.as_deref());
 
     match cli.cmd {
+        Cmd::Tour { cmd } => {
+            match cmd {
+                TourCmd::Prompt => unreachable!(),
+                TourCmd::Show => {
+                    let range = repo.resolve_range(base, head)?;
+                    let tour = Tour::load(&repo, &range)?.context("no tour yet; run `revu tour prompt` to get started")?;
+                    if tour.is_stale(&range) { eprintln!("revu: tour is stale; the reviewed commits changed"); }
+                    print_json(&tour)?;
+                }
+                TourCmd::Import { file } => {
+                    let text = if file.as_os_str() == "-" {
+                        std::io::read_to_string(std::io::stdin())?
+                    } else {
+                        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?
+                    };
+                    let mut tour: Tour = serde_json::from_str(&text).context("invalid tour JSON")?;
+                    let review = Review::load(repo, base, head, 3)?;
+                    tour.save(&review)?;
+                    println!("Saved tour: {} ({} stops)", tour.title, tour.stops.len());
+                }
+            }
+        }
         Cmd::Files { json } => {
             let r = Review::load(repo, base, head, 0)?;
             if json {
