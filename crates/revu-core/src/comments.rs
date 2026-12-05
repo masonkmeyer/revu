@@ -135,7 +135,9 @@ fn slug(s: &str) -> String {
 impl Store {
     /// One store per reviewed branch. Detached HEADs key on the short sha.
     pub fn open(repo: &Repo, range: &Range) -> Result<Self> {
-        let key = if range.head_ref == "HEAD" {
+        let key = if range.head_ref == "WORKTREE" {
+            format!("worktree-{}", repo.current_branch().unwrap_or_else(|| range.base_sha.clone()))
+        } else if range.head_ref == "HEAD" {
             repo.current_branch().unwrap_or_else(|| format!("detached-{}", &range.head_sha[..7]))
         } else {
             range.head_ref.clone()
@@ -144,7 +146,8 @@ impl Store {
         let key = if key.starts_with("refs/revu/github/") {
             format!("github-{}", key.bytes().map(|b| format!("{b:02x}")).collect::<String>())
         } else { slug(&key) };
-        let path = repo.state_dir()?.join("comments").join(format!("{key}.json"));
+        let directory = if range.head_ref == "WORKTREE" { "working-comments" } else { "comments" };
+        let path = repo.state_dir()?.join(directory).join(format!("{key}.json"));
         let mut store = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str::<Store>(&text)
                 .with_context(|| format!("corrupt comment store at {}", path.display()))?,

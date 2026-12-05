@@ -51,14 +51,17 @@ pub struct TourStop {
 
 impl Tour {
     pub fn path(repo: &Repo, range: &Range) -> Result<PathBuf> {
-        let key = if range.head_ref == "HEAD" {
+        let key = if range.head_ref == "WORKTREE" {
+            format!("worktree-{}", repo.current_branch().unwrap_or_else(|| range.base_sha.clone()))
+        } else if range.head_ref == "HEAD" {
             repo.current_branch().unwrap_or_else(|| format!("detached-{}", range.head_sha))
         } else {
             range.head_ref.clone()
         };
         // Hex encoding keeps branch names distinct and cannot escape the state directory.
         let key: String = key.bytes().map(|b| format!("{b:02x}")).collect();
-        Ok(repo.state_dir()?.join("tours").join(format!("{key}.json")))
+        let directory = if range.head_ref == "WORKTREE" { "working-tours" } else { "tours" };
+        Ok(repo.state_dir()?.join(directory).join(format!("{key}.json")))
     }
 
     pub fn load(repo: &Repo, range: &Range) -> Result<Option<Self>> {

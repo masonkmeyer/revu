@@ -246,6 +246,8 @@ impl ReviewApp {
         let view_files = review.files.clone();
         let head_label = if let Some(revu_core::SourceControl::GitHub(pr)) = &review.source {
             format!("{}/{} #{} · {}", pr.owner, pr.repo, pr.number, pr.title)
+        } else if review.range.head_ref == "WORKTREE" {
+            "Pending changes".into()
         } else if review.range.head_ref == "HEAD" {
             review.repo.current_branch().unwrap_or_else(|| review.range.head_sha[..7].to_string())
         } else {

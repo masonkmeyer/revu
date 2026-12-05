@@ -291,3 +291,68 @@ fn pr_comment_stores_keep_repository_identities_distinct() {
     range.head_ref = "refs/revu/github/o_repo/name/1/head".into();
     assert!(Store::open(&f.repo, &range).unwrap().comments.is_empty());
 }
+
+#[test]
+fn pending_review_includes_staged_unstaged_and_untracked_without_changing_git_state() {
+    let f = fixture();
+    let d = f.repo.root();
+    write(d, "lib.rs", "a\nhuman_line\nPENDING\nc\nagent_line\n");
+    write(d, "staged.rs", "staged\n");
+    git(d, &["add", "staged.rs"]);
+    write(d, "untracked.rs", "untracked\n");
+    write(d, ".gitignore", "ignored.rs\n");
+    write(d, "ignored.rs", "do not review\n");
+    std::fs::remove_file(d.join("new.rs")).unwrap();
+    let index_path = f.repo.git(["rev-parse", "--path-format=absolute", "--git-path", "index"]).unwrap();
+    let index_before = std::fs::read(index_path.trim()).unwrap();
+    let head_before = f.repo.git(["rev-parse", "HEAD"]).unwrap();
+    let refs_before = f.repo.git(["show-ref"]).unwrap();
+    let review = Review::load_source(f.repo.clone(), None, None, None, 3).unwrap();
+    assert_eq!(review.range.head_ref, "WORKTREE");
+    assert_eq!(review.range.merge_base, head_before.trim());
+    let paths: Vec<_> = review.files.iter().map(FileDiff::path).collect();
+    assert_eq!(paths, [".gitignore", "lib.rs", "new.rs", "staged.rs", "untracked.rs"]);
+    assert_eq!(review.file("new.rs").unwrap().status, FileStatus::Deleted);
+    assert!(review.provenance.commits.is_empty(), "no synthetic commit in the UI");
+    assert_eq!(review.explain("lib.rs", 3).unwrap().source, LineSource::Uncommitted);
+    assert_eq!(review.explain("untracked.rs", 1).unwrap().source, LineSource::Uncommitted);
+    assert!(review.text_at(&review.range.head_sha, "lib.rs").unwrap().contains("PENDING"));
+    assert!(review.syntax_at(&review.range.head_sha, "lib.rs").is_some());
+    let fresh = Review::load_source(f.repo.clone(), None, None, None, 3).unwrap();
+    assert_eq!(review.range, fresh.range, "unchanged files produce stable snapshots");
+    let mut store = review.store().unwrap();
+    store.add(&review.repo, &review.range, "untracked.rs", Side::New, 1, 1, Kind::Question, "why?".into(), Author::Human { name: "me".into() }).unwrap();
+    store.save().unwrap();
+    assert_eq!(fresh.store().unwrap().comments.len(), 1);
+    let mut tour = Tour { title: "Pending tour".into(), body: "Overview".into(),
+        stops: vec![TourStop { title: "New file".into(), body: "Why".into(), path: "untracked.rs".into(), side: Side::New, start_line: 1, end_line: 1 }],
+        head_sha: String::new(), merge_base: String::new() };
+    tour.save(&review).unwrap();
+    assert!(!Tour::load(&fresh.repo, &fresh.range).unwrap().unwrap().is_stale(&fresh.range));
+    let committed = Review::load_source(f.repo.clone(), Some("main"), None, None, 3).unwrap();
+    assert!(committed.file("untracked.rs").is_none(), "explicit branch reviews still use committed files");
+    assert!(committed.store().unwrap().comments.is_empty(), "pending comments have their own store");
+    assert_eq!(std::fs::read(index_path.trim()).unwrap(), index_before);
+    assert_eq!(f.repo.git(["rev-parse", "HEAD"]).unwrap(), head_before);
+    assert_eq!(f.repo.git(["show-ref"]).unwrap(), refs_before);
+    assert_eq!(std::fs::read_to_string(d.join("untracked.rs")).unwrap(), "untracked\n");
+}
+
+#[test]
+fn pending_review_works_before_the_first_commit_and_when_clean() {
+    let temp = tempfile::tempdir().unwrap();
+    git(temp.path(), &["init", "-q", "-b", "main"]);
+    write(temp.path(), "first.rs", "first line\n");
+    let repo = Repo::discover(temp.path()).unwrap();
+    let review = Review::load_source(repo.clone(), None, None, None, 3).unwrap();
+    assert_eq!(review.files.len(), 1);
+    assert_eq!(review.files[0].status, FileStatus::Added);
+    assert_eq!(review.explain("first.rs", 1).unwrap().source, LineSource::Uncommitted);
+    assert!(repo.git(["rev-parse", "--verify", "HEAD"]).is_err());
+    assert!(!temp.path().join(".git/index").exists(), "snapshot doesn't create a real index");
+    git(temp.path(), &["add", "."]);
+    git(temp.path(), &["commit", "-qm", "first"]);
+    let clean = Review::load_source(repo, None, None, None, 3).unwrap();
+    assert!(clean.files.is_empty());
+    assert_eq!(clean.range.head_sha, clean.range.base_sha);
+}

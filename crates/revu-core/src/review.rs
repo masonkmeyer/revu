@@ -53,12 +53,15 @@ impl Review {
     pub fn load(repo: Repo, base: Option<&str>, head: Option<&str>, context: u32) -> Result<Self> {
         let range = repo.resolve_range(base, head)?;
         let files = diff::load(&repo, &range, context)?;
-        let provenance = Provenance::load(&repo, &range)?;
+        let provenance = if range.head_ref == "WORKTREE" { Provenance::default() } else { Provenance::load(&repo, &range)? };
         Ok(Self { repo, range, files, provenance, source: None })
     }
 
     pub fn load_source(repo: Repo, base: Option<&str>, head: Option<&str>, pr: Option<&str>, context: u32) -> Result<Self> {
-        let Some(input) = pr else { return Self::load(repo, base, head, context) };
+        let Some(input) = pr else {
+            let head = head.or_else(|| base.is_none().then_some("WORKTREE"));
+            return Self::load(repo, base, head, context);
+        };
         anyhow::ensure!(base.is_none() && head.is_none(), "--pr cannot be combined with --base or --head");
         let pr = crate::PullRequest::load(&repo, input)?;
         let (base, head) = pr.fetch(&repo)?;
@@ -130,7 +133,15 @@ impl Review {
 
     /// Per-line origin for the head version of `path` (index 0 = line 1).
     pub fn origins(&self, path: &str) -> Result<Vec<LineSource>> {
-        self.provenance.blame(&self.repo, &self.range, path)
+        let mut origins = self.provenance.blame(&self.repo, &self.range, path)?;
+        if self.range.head_ref == "WORKTREE" {
+            for origin in &mut origins {
+                if matches!(origin, LineSource::Branch { sha } if sha == &self.range.head_sha) {
+                    *origin = LineSource::Uncommitted;
+                }
+            }
+        }
+        Ok(origins)
     }
 
     pub fn explain(&self, path: &str, line: u32) -> Result<Explanation> {
@@ -152,7 +163,7 @@ impl Review {
         });
         let commit = match &source {
             LineSource::Branch { sha } => self.provenance.get(sha).cloned(),
-            LineSource::PreExisting { .. } => None,
+            LineSource::PreExisting { .. } | LineSource::Uncommitted => None,
         };
         Ok(Explanation { path: path.into(), line, text, changed_in_branch, source, commit })
     }

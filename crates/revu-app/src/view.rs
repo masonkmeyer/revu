@@ -369,6 +369,7 @@ fn cell(
             ViewMode::Commit(sha) => shared.colors.get(sha).map(|c| (*c, shared.commits.get(sha).cloned())),
             ViewMode::Branch => match shared.origins.get(&path).and_then(|o| o.get(no as usize - 1)) {
                 Some(LineSource::Branch { sha }) => shared.colors.get(sha).map(|c| (*c, shared.commits.get(sha).cloned())),
+                Some(LineSource::Uncommitted) => Some((theme::accent(), None)),
                 Some(LineSource::PreExisting { .. }) => Some((theme::moved(), None)),
                 None => None,
             },
@@ -412,7 +413,10 @@ fn cell(
         .collect();
     let styled = StyledText::new(text).with_highlights(combine_highlights(syntax_runs, diff_runs));
 
+    let uncommitted = shared.origins.get(&path).and_then(|o| no.checked_sub(1).and_then(|n| o.get(n as usize)))
+        == Some(&LineSource::Uncommitted);
     let hover_text = match (&source, l.kind) {
+        _ if uncommitted => format!("line {no} · uncommitted change"),
         (Some((_, Some(c))), _) => {
             format!("line {no}  \u{b7}  {} {}  \u{b7}  {}  \u{b7}  {}", c.short, c.summary, c.origin.label(), ago(c.time))
         }

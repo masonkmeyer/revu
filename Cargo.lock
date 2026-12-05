@@ -4573,6 +4573,7 @@ name = "revu-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cocoa 0.26.0",
  "gpui",
  "mermaid-rs-renderer",
  "pulldown-cmark",
@@ -4586,6 +4587,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "revu-app",
  "revu-core",
  "serde",
  "serde_json",

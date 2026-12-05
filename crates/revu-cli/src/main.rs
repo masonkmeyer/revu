@@ -20,14 +20,26 @@ struct Cli {
     /// Branch to compare against (default: origin's default branch, else main/master).
     #[arg(long, global = true)]
     base: Option<String>,
-    /// Branch or commit under review (default: HEAD).
+    /// Branch or commit under review (default: WORKTREE; with --base: HEAD).
     #[arg(long, global = true)]
     head: Option<String>,
     /// Review a GitHub PR URL or number (requires gh auth login).
     #[arg(long, global = true, conflicts_with_all = ["base", "head"])]
     pr: Option<String>,
+    /// Open the viewer in this folder (default: current directory).
+    #[arg(value_name = "FOLDER", conflicts_with = "dir")]
+    folder: Option<PathBuf>,
+    /// Start the viewer in split layout.
+    #[arg(long)]
+    split: bool,
+    /// Viewer theme, e.g. dracula or nord.
+    #[arg(long)]
+    theme: Option<String>,
+    /// Open the viewer's saved tour.
+    #[arg(long = "tour")]
+    open_tour: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -193,7 +205,15 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    if matches!(&cli.cmd, Cmd::Tour { cmd: TourCmd::Prompt }) {
+    let Some(cmd) = cli.cmd else {
+        return revu_app::run(revu_app::Options {
+            dir: cli.folder.unwrap_or(cli.dir), base: cli.base, head: cli.head, pr: cli.pr,
+            split: cli.split, theme: cli.theme, tour: cli.open_tour,
+        });
+    };
+    anyhow::ensure!(cli.folder.is_none() && !cli.split && cli.theme.is_none() && !cli.open_tour,
+        "FOLDER, --split, --theme and --tour open the viewer; use them without a subcommand");
+    if matches!(&cmd, Cmd::Tour { cmd: TourCmd::Prompt }) {
         let (settings, warning) = Settings::default_path().as_deref().map_or((Settings::default(), None), Settings::load);
         if let Some(warning) = warning { eprintln!("revu: {warning}"); }
         print!("{}", settings.tour_prompt);
@@ -202,7 +222,7 @@ fn run() -> Result<()> {
     let repo = Repo::discover(&cli.dir)?;
     let (base, head, pr) = (cli.base.as_deref(), cli.head.as_deref(), cli.pr.as_deref());
 
-    match cli.cmd {
+    match cmd {
         Cmd::Tour { cmd } => {
             match cmd {
                 TourCmd::Prompt => unreachable!(),
@@ -306,6 +326,7 @@ fn run() -> Result<()> {
             }
             println!("{}:{}  {}", e.path, e.line, e.text.trim());
             match (&e.source, &e.commit) {
+                (LineSource::Uncommitted, _) => println!("  uncommitted change"),
                 (LineSource::Branch { .. }, Some(c)) => {
                     println!("  written by {} — {} ({}, {})", c.short, c.summary, c.origin.label(), ago(c.time));
                 }
@@ -434,6 +455,7 @@ fn print_file_diff(r: &Review, f: &FileDiff, gutter: bool, color: bool) -> Resul
                     let o = r.provenance.get(sha).map_or('?', |c| if matches!(c.origin, Origin::Agent { .. }) { 'A' } else { 'H' });
                     format!("{} {o}", &sha[..7])
                 }
+                (LineKind::Added, Some(LineSource::Uncommitted)) => "pending ".into(),
                 (LineKind::Added, Some(LineSource::PreExisting { .. })) => "moved   ".into(),
                 _ => String::new(),
             };
@@ -496,5 +518,38 @@ fn ago(ts: i64) -> String {
         60..=3599 => format!("{}m ago", d / 60),
         3600..=86399 => format!("{}h ago", d / 3600),
         _ => format!("{}d ago", d / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_is_the_default_and_accepts_a_folder_and_options() {
+        let cli = Cli::try_parse_from(["revu"]).unwrap();
+        assert!(cli.cmd.is_none());
+        assert!(cli.folder.is_none());
+        assert_eq!(cli.dir, PathBuf::from("."));
+        let cli = Cli::try_parse_from(["revu", "/tmp/repository", "--pr", "123", "--tour", "--split", "--theme", "dracula"]).unwrap();
+        assert!(cli.cmd.is_none());
+        assert_eq!(cli.folder, Some(PathBuf::from("/tmp/repository")));
+        assert_eq!(cli.pr.as_deref(), Some("123"));
+        assert!(cli.open_tour && cli.split);
+        assert_eq!(cli.theme.as_deref(), Some("dracula"));
+        let cli = Cli::try_parse_from(["revu", "-C", "/tmp/repository", "--base", "main"]).unwrap();
+        assert_eq!(cli.dir, PathBuf::from("/tmp/repository"));
+        assert!(cli.cmd.is_none());
+    }
+
+    #[test]
+    fn existing_agent_subcommands_are_still_recognized() {
+        let cli = Cli::try_parse_from(["revu", "--pr", "123", "diff", "src/lib.rs"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Diff { path: Some(path), .. }) if path == "src/lib.rs"));
+        let cli = Cli::try_parse_from(["revu", "comments", "--json"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Comment(_))));
+        let cli = Cli::try_parse_from(["revu", "tour", "prompt"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Tour { cmd: TourCmd::Prompt })));
+        assert!(Cli::try_parse_from(["revu", "folder", "-C", "other"]).is_err());
     }
 }

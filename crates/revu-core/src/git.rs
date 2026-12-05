@@ -78,6 +78,44 @@ impl Repo {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Freeze pending files in an isolated index. Objects are private snapshots,
+    /// with no branch/ref updates and no changes to the user's index or files.
+    fn working_range(&self, base: Option<&str>) -> Result<Range> {
+        let temp = tempfile::tempdir()?;
+        let index = temp.path().join("index");
+        let snapshot_git = |args: &[&str]| -> Result<String> {
+            let out = Command::new("git").arg("-C").arg(&self.root).args(["-c", "commit.gpgsign=false"]).args(args)
+                .env("GIT_INDEX_FILE", &index)
+                .env("GIT_AUTHOR_NAME", "revu snapshot").env("GIT_AUTHOR_EMAIL", "snapshot@revu.local")
+                .env("GIT_COMMITTER_NAME", "revu snapshot").env("GIT_COMMITTER_EMAIL", "snapshot@revu.local")
+                // Stable metadata makes the snapshot ID depend only on the files and parent.
+                .env("GIT_AUTHOR_DATE", "@0 +0000").env("GIT_COMMITTER_DATE", "@0 +0000")
+                .output().context("creating working-directory snapshot")?;
+            anyhow::ensure!(out.status.success(), "git snapshot failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            Ok(String::from_utf8(out.stdout)?.trim().to_string())
+        };
+        let head = match self.verify_commit("HEAD") {
+            Ok(head) => head,
+            Err(_) => {
+                snapshot_git(&["read-tree", "--empty"])?;
+                let empty = snapshot_git(&["write-tree"])?;
+                snapshot_git(&["commit-tree", &empty, "-m", "Empty repository"])?
+            }
+        };
+        snapshot_git(&["read-tree", &head])?;
+        snapshot_git(&["add", "--all", "--", "."])?;
+        let tree = snapshot_git(&["write-tree"])?;
+        let head_sha = if self.git(["rev-parse", &format!("{head}^{{tree}}")])?.trim() == tree {
+            head.clone()
+        } else {
+            snapshot_git(&["commit-tree", &tree, "-p", &head, "-m", "Pending changes"])?
+        };
+        let base_ref = base.unwrap_or("HEAD").to_string();
+        let base_sha = if base.is_none() || base == Some("HEAD") { head } else { self.verify_commit(&base_ref)? };
+        let merge_base = self.git(["merge-base", &base_sha, &head_sha])?.trim().to_string();
+        Ok(Range { base_ref, head_ref: "WORKTREE".into(), base_sha, head_sha, merge_base })
+    }
+
     fn verify_commit(&self, rev: &str) -> Result<String> {
         let spec = format!("{rev}^{{commit}}");
         self.git(["rev-parse", "--verify", "--quiet", &spec])
@@ -108,6 +146,7 @@ impl Repo {
     }
 
     pub fn resolve_range(&self, base: Option<&str>, head: Option<&str>) -> Result<Range> {
+        if head == Some("WORKTREE") { return self.working_range(base); }
         let head_ref = head.unwrap_or("HEAD").to_string();
         let base_ref = match base {
             Some(b) => b.to_string(),

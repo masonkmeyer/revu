@@ -10,11 +10,20 @@ Three layers, one shared core:
 | `revu-cli` → `revu` | done | what your **agent** runs to read/answer your comments |
 | `revu-app` | working, partly verified | the GPUI viewer (see below) |
 
-## Install the CLI
+## Install
 
 ```sh
 cargo install --path crates/revu-cli
 ```
+
+Run `revu` in a Git repository to open the UI, or `revu /path/to/repo` from
+anywhere. By default it shows pending changes against `HEAD`: staged changes,
+unstaged edits, deletions, and untracked files (excluding Git-ignored files).
+This also works before the first commit. The same default applies to `revu diff`
+and other CLI commands, so comments and tours refer to the same review.
+Use `--base main` for committed branch changes, or `--pr` for a pull request.
+`--head WORKTREE --base main` includes pending changes in a branch comparison.
+The same command provides the agent-facing subcommands below.
 
 ## Tell your agent about it
 
@@ -40,7 +49,7 @@ revu files                              # changed files, +/- counts
 revu log                                # branch commits: human vs agent, surviving lines each
 revu why src/lib.rs:42                  # which commit wrote this line (last)?
 revu history src/lib.rs:10-20           # every commit that shaped it, oldest first
-revu diff [path]                        # branch diff; added lines show commit + H/A in a gutter
+revu diff [path]                        # pending changes (use --base main for the branch diff)
 revu diff --commit 9c1afa9              # just one commit's changes
 
 revu comment add src/lib.rs:10-14 -m "why clone here?"      # kinds: confusion|question|concern|note
@@ -51,7 +60,7 @@ revu comment reply c3 --agent Claude -m "…"
 revu comment resolve c3 [--reopen]
 ```
 
-`--base` / `--head` pick the branches (default: origin's default branch → `HEAD`). The diff is taken
+`--base` / `--head` pick committed revisions; a plain launch reviews pending files against `HEAD`. The diff is taken
 against the **merge base**, like a GitHub PR, so commits landing on `main` later never appear as reverts.
 
 ## GitHub pull requests
@@ -65,8 +74,8 @@ URL (or a PR number for the current repository), then choose **Open diff** or **
 You can also launch directly:
 
 ```sh
-cargo run -p revu-app -- /path/to/repo --pr https://github.com/owner/repo/pull/123
-cargo run -p revu-app -- /path/to/repo --pr 123 --tour
+revu /path/to/repo --pr https://github.com/owner/repo/pull/123
+revu /path/to/repo --pr 123 --tour
 revu --pr 123 diff
 revu --pr 123 files --json
 revu --pr 123 tour import tour.json
@@ -100,14 +109,20 @@ known agent (Claude, Codex, Copilot, Cursor, Aider, …) or a `[bot]` identity.
 
 ## Where state lives
 
+Pending reviews use an isolated temporary Git index and immutable local snapshot
+objects, so syntax, comments, and tours see the same file contents. This does not
+stage files, create a branch commit, or modify the working tree. Reopen the viewer
+to capture later edits. Pending review comments and tours are stored separately
+from committed branch reviews.
+
 `.git/revu/comments/<branch>.json` — inside `.git`, so it never shows in `git status` and can't be
 committed by accident. Each comment stores the anchored text, so if the branch moves the comment is
 re-found (`moved`) or flagged `outdated` instead of silently pointing at the wrong line.
 
-## The viewer (`revu-app`)
+## The viewer
 
 ```sh
-cargo run -p revu-app -- /path/to/repo [--base main] [--head my-branch] [--split] [--theme dracula]
+revu [/path/to/repo] [--base main] [--head my-branch] [--split] [--theme dracula]
 ```
 
 - **Settings** (⌘, or the header button): theme cards with a live preview, diff layout, and **ignored files**.

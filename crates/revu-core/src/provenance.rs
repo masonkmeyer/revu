@@ -45,6 +45,8 @@ pub struct CommitInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum LineSource {
+    /// Present in the working directory, but not committed.
+    Uncommitted,
     /// Last written by this commit, which is on the branch under review.
     Branch { sha: String },
     /// Already existed before the branch. If the diff nonetheless shows the

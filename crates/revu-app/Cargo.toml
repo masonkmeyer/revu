@@ -21,3 +21,6 @@ mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 # Lets tests drive the real view with simulated keystrokes (see `app::tests`).
 gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
 tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cocoa = "=0.26.0"
