@@ -64,14 +64,18 @@ impl Review {
         Store::open(&self.repo, &self.range)
     }
 
+    /// `path` as it existed at `rev`; `None` if it isn't there.
+    pub fn text_at(&self, rev: &str, path: &str) -> Option<String> {
+        self.repo.git(["show", &format!("{rev}:{path}")]).ok()
+    }
+
     /// Syntax tokens for `path` as it existed at `rev` (`result[n]` = line `n + 1`).
     /// `None` for unknown languages, huge files, or a path that isn't there.
     pub fn syntax_at(&self, rev: &str, path: &str) -> Option<Vec<Vec<Span>>> {
         if !syntax::supports(path) {
             return None;
         }
-        let text = self.repo.git(["show", &format!("{rev}:{path}")]).ok()?;
-        syntax::highlight(path, &text)
+        syntax::highlight(path, &self.text_at(rev, path)?)
     }
 
     /// The diff for just one branch commit (sha prefix accepted).
@@ -126,8 +130,14 @@ impl Review {
     /// Lines contributed per branch commit, oldest commit first — the data
     /// behind a "who wrote what" gutter or summary bar.
     pub fn lines_by_commit(&self) -> Result<Vec<(CommitInfo, usize)>> {
+        self.lines_by_commit_in(|_| true)
+    }
+
+    /// Like [`Self::lines_by_commit`], counting only files whose path `keep` accepts
+    /// (so files the viewer hides don't inflate a commit's tally).
+    pub fn lines_by_commit_in(&self, keep: impl Fn(&str) -> bool) -> Result<Vec<(CommitInfo, usize)>> {
         let mut counts: HashMap<String, usize> = HashMap::new();
-        for f in self.files.iter().filter(|f| !f.binary && f.new_path.is_some()) {
+        for f in self.files.iter().filter(|f| !f.binary && f.new_path.is_some() && keep(f.path())) {
             let origins = self.origins(f.path())?;
             for l in f.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Added) {
                 if let Some(LineSource::Branch { sha }) = l.new_lineno.and_then(|n| origins.get(n as usize - 1)) {

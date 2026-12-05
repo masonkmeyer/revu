@@ -1,6 +1,6 @@
 //! Drawing: rows of the diff list plus the chrome around it.
 
-use crate::app::{Composer, Layout, ReviewApp, Row, Sel, Shared, ViewMode};
+use crate::app::{Composer, EXPAND_STEP, Layout, ReviewApp, Row, Sel, Shared, ViewMode};
 use crate::funnel;
 use crate::palette::{self, Tag};
 use crate::theme::{self, FONT_PX, LINE_H, MONO};
@@ -9,7 +9,7 @@ use gpui::{
     ParentElement, Render, SharedString, Stateful, Styled, StyledText, WeakEntity, Window, combine_highlights, div,
     prelude::*, px,
 };
-use revu_core::{Funnel, Kind, LineKind, LineSource, Location, Origin, Side, SplitRow, Status};
+use revu_core::{Funnel, Grow, Kind, LineKind, LineSource, Location, Origin, Side, SplitRow, Status};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn ago(ts: i64) -> String {
@@ -92,8 +92,9 @@ fn button(id: impl Into<gpui::ElementId>, label: &str, color: Hsla) -> Stateful<
 
 pub fn render_row(ix: usize, shared: &Shared, sel: Option<&Sel>, composer: Option<&Composer>, app: &WeakEntity<ReviewApp>) -> AnyElement {
     match &shared.rows[ix] {
-        Row::File(fi) => file_header(shared, *fi),
-        Row::Hunk(fi, hi) => hunk_header(shared, *fi, *hi),
+        Row::File(fi) => file_header(ix, shared, *fi, app),
+        Row::Hunk(fi, hi) => hunk_header(ix, shared, *fi, *hi, app),
+        Row::Tail(fi) => tail_bar(ix, shared, *fi, app),
         Row::Line(fi, hi, li) => line_row(ix, shared, *fi, *hi, *li, sel, app),
         Row::Split(fi, hi, sr) => split_row(ix, shared, (*fi, *hi), *sr, sel, app),
         Row::Thread(ci) => thread_card(ix, shared, *ci, app),
@@ -103,8 +104,18 @@ pub fn render_row(ix: usize, shared: &Shared, sel: Option<&Sel>, composer: Optio
     }
 }
 
-fn file_header(shared: &Shared, fi: usize) -> AnyElement {
+fn file_header(ix: usize, shared: &Shared, fi: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
     let f = &shared.files[fi];
+    let info = shared.info[fi];
+    // Clicking the header flips between the changes alone and the whole file.
+    let toggle = if f.hidden_total(info.total) > 0 {
+        Some("Show full file")
+    } else if info.expanded {
+        Some("Show changes only")
+    } else {
+        None
+    };
+    let app = app.clone();
     let path = f.path();
     let (dir, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
     let open = shared
@@ -123,6 +134,7 @@ fn file_header(shared: &Shared, fi: usize) -> AnyElement {
         .w_full()
         .child(
             div()
+                .id(("file-head", ix))
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -131,6 +143,11 @@ fn file_header(shared: &Shared, fi: usize) -> AnyElement {
                 .bg(theme::panel())
                 .border_y_1()
                 .border_color(theme::border())
+                .when(toggle.is_some(), |d| {
+                    d.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(move |_ev: &ClickEvent, _w, cx| {
+                        app.update(cx, |this, cx| this.toggle_full(fi, cx)).ok();
+                    })
+                })
                 .child(pill(letter, theme::file_status_color(f.status)))
                 .child(
                     div()
@@ -141,14 +158,25 @@ fn file_header(shared: &Shared, fi: usize) -> AnyElement {
                 )
                 .child(div().text_color(theme::add_fg()).text_size(px(12.)).child(format!("+{}", f.additions())))
                 .child(div().text_color(theme::rem_fg()).text_size(px(12.)).child(format!("−{}", f.deletions())))
-                .when(open > 0, |d| d.child(pill(format!("{open} open"), theme::kind_color(Kind::Confusion)))),
+                .when(info.ignored, |d| d.child(pill("ignored", theme::dim())))
+                .when(open > 0, |d| d.child(pill(format!("{open} open"), theme::kind_color(Kind::Confusion))))
+                .when_some(toggle, |d, label| {
+                    d.child(div().flex_1()).child(div().text_size(px(11.)).text_color(theme::dim()).child(label))
+                }),
         )
         .into_any_element()
 }
 
-fn hunk_header(shared: &Shared, fi: usize, hi: usize) -> AnyElement {
-    let h = &shared.files[fi].hunks[hi];
+/// Room for the expand arrows at the left of a gap bar, so the text beside them lines up.
+const ARROW_SLOT: f32 = 50.;
+
+fn hunk_header(ix: usize, shared: &Shared, fi: usize, hi: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
+    let f = &shared.files[fi];
+    let h = &f.hunks[hi];
+    // The unchanged lines between the previous hunk (or the top of the file) and this one.
+    let hidden = f.hidden(hi, shared.info[fi].total);
     div()
+        .w_full()
         .flex()
         .items_center()
         .gap(px(10.))
@@ -158,9 +186,83 @@ fn hunk_header(shared: &Shared, fi: usize, hi: usize) -> AnyElement {
         .font_family(MONO)
         .text_size(px(11.))
         .text_color(theme::faint())
+        .child(div().w(px(ARROW_SLOT)).flex_none().child(expand_arrows(ix, fi, hi, hidden, hi == 0, false, app)))
         .child(format!("@@ −{} +{}", h.old_start, h.new_start))
         .when(!h.section.is_empty(), |d| d.child(div().text_color(theme::dim()).child(h.section.clone())))
+        .when(hidden > 0, |d| d.child(div().flex_1()).child(format!("{hidden} hidden")))
         .into_any_element()
+}
+
+/// After a file's last hunk: whatever the diff never reached, down to the end of the file.
+fn tail_bar(ix: usize, shared: &Shared, fi: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
+    let f = &shared.files[fi];
+    let gap = f.hunks.len();
+    let hidden = f.hidden(gap, shared.info[fi].total);
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .h(px(24.))
+        .px(px(14.))
+        .bg(theme::hunk_bg())
+        .font_family(MONO)
+        .text_size(px(11.))
+        .text_color(theme::faint())
+        .child(div().w(px(ARROW_SLOT)).flex_none().child(expand_arrows(ix, fi, gap, hidden, false, true, app)))
+        .child(format!("{hidden} more {}", if hidden == 1 { "line" } else { "lines" }))
+        .into_any_element()
+}
+
+/// The ↑ / ↓ buttons of a gap bar. A gap bigger than one step offers a step in each
+/// direction that has a hunk to grow; a small one is revealed whole by a single click.
+fn expand_arrows(ix: usize, fi: usize, gap: usize, hidden: u32, first: bool, last: bool, app: &WeakEntity<ReviewApp>) -> Div {
+    let lines = |n: u32| if n == 1 { "line".to_string() } else { "lines".to_string() };
+    let actions: Vec<(&str, Grow, u32, String)> = if hidden == 0 {
+        Vec::new()
+    } else if hidden <= EXPAND_STEP {
+        let (glyph, dir) = if first {
+            ("\u{2191}", Grow::Up)
+        } else if last {
+            ("\u{2193}", Grow::Down)
+        } else {
+            ("\u{2195}", Grow::Up)
+        };
+        vec![(glyph, dir, u32::MAX, format!("show the {hidden} hidden {}", lines(hidden)))]
+    } else {
+        let mut v = Vec::new();
+        if !first {
+            v.push(("\u{2193}", Grow::Down, EXPAND_STEP, format!("show {EXPAND_STEP} more lines below the previous change")));
+        }
+        if !last {
+            v.push(("\u{2191}", Grow::Up, EXPAND_STEP, format!("show {EXPAND_STEP} more lines above the next change")));
+        }
+        v
+    };
+    div().flex().gap(px(2.)).children(actions.into_iter().enumerate().map(|(k, (glyph, dir, n, hint))| {
+        let (hover_app, click_app) = (app.clone(), app.clone());
+        div()
+            .id(("expand", ix * 2 + k))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(22.))
+            .h(px(18.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_color(theme::dim())
+            .hover(|s| s.bg(theme::raised()).text_color(theme::accent()))
+            .on_hover(move |hovered, _w, cx| {
+                if *hovered {
+                    let hint = hint.clone();
+                    hover_app.update(cx, |this, cx| this.set_hover(Some(hint), cx)).ok();
+                }
+            })
+            .on_click(move |_ev: &ClickEvent, _w, cx| {
+                click_app.update(cx, |this, cx| this.expand(fi, gap, dir, n, cx)).ok();
+            })
+            .child(glyph)
+    }))
 }
 
 /// How a line cell is laid out.
@@ -618,6 +720,7 @@ impl Render for ReviewApp {
             )
             .child(self.status_bar())
             .children(self.palette_overlay(cx))
+            .children(self.settings_overlay(cx))
     }
 }
 
@@ -653,8 +756,10 @@ impl ReviewApp {
             .child(div().text_color(theme::add_fg()).text_size(px(12.)).child(format!("+{adds}")))
             .child(div().text_color(theme::rem_fg()).text_size(px(12.)).child(format!("−{dels}")))
             .when(open > 0, |d| d.child(pill(format!("{open} open comments"), theme::kind_color(Kind::Confusion))))
+            .children(self.ignored_pill(cx))
             .child(div().flex_1())
             .child(self.search_button(cx))
+            .child(self.settings_button(cx))
             .child(self.theme_toggle(cx))
             .child(self.layout_toggle(cx))
             .when_some(
@@ -816,8 +921,10 @@ impl ReviewApp {
             TreeRow::File { index, name, depth } => {
                 let f = &self.files[index];
                 let open = self.comments_in(f.path());
+                let ignored = self.shared.info.get(index).is_some_and(|i| i.ignored);
                 div()
                     .id(("file", ix))
+                    .when(ignored, |d| d.opacity(0.55))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -865,6 +972,376 @@ impl ReviewApp {
                     ),
             )
             .child(div().id("sidebar").flex_1().min_h_0().py(px(6.)).overflow_y_scroll().children(rows))
+    }
+
+    /// "3 ignored hidden" (or "showing 3 ignored"): says what the ignore patterns are doing
+    /// to this view, and flips it with a click. Warns if a hidden file holds an open comment.
+    fn ignored_pill(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let n = self.ignored_count();
+        if n == 0 {
+            return None;
+        }
+        let showing = self.settings.show_ignored;
+        let with_comments = self.hidden_open_comments();
+        let (label, color) = if showing {
+            (format!("showing {n} ignored"), theme::accent())
+        } else if with_comments > 0 {
+            (format!("{n} ignored hidden \u{b7} {with_comments} open comment{}", if with_comments == 1 { "" } else { "s" }), theme::kind_color(Kind::Confusion))
+        } else {
+            (format!("{n} ignored hidden"), theme::dim())
+        };
+        Some(
+            div()
+                .id("ignored-pill")
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(color.opacity(0.45))
+                .text_color(color)
+                .text_size(px(11.5))
+                .cursor_pointer()
+                .hover(move |s| s.bg(color.opacity(0.12)))
+                .child(label)
+                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_show_ignored(!showing, cx))),
+        )
+    }
+
+    fn settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("open-settings")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::border())
+            .text_size(px(11.5))
+            .text_color(theme::dim())
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme::text()).border_color(theme::faint()))
+            .child("Settings")
+            .child(kbd("\u{2318},"))
+            .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_settings(cx)))
+    }
+
+    /// A tiny code sample in a theme's own colors: enough to judge it before picking it.
+    fn theme_preview(sw: [Hsla; 6]) -> Div {
+        let [bg, _panel, text, accent, add, rem] = sw;
+        let bar = |color: Hsla, w: f32| div().h(px(4.)).w(px(w)).flex_none().rounded(px(2.)).bg(color);
+        let line = |wash: Hsla| div().flex().items_center().gap(px(4.)).h(px(10.)).px(px(4.)).rounded(px(2.)).bg(wash);
+        div()
+            .flex_1()
+            .min_w_0()
+            .h(px(64.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .p(px(7.))
+            .bg(bg)
+            .child(line(gpui::transparent_black()).child(bar(accent, 14.)).child(bar(text.opacity(0.55), 40.)))
+            .child(line(add.opacity(0.18)).child(bar(add, 6.)).child(bar(text.opacity(0.55), 52.)))
+            .child(line(rem.opacity(0.18)).child(bar(rem, 6.)).child(bar(text.opacity(0.55), 36.)))
+            .child(line(gpui::transparent_black()).child(bar(text.opacity(0.35), 26.)).child(bar(accent.opacity(0.7), 18.)))
+    }
+
+    /// The settings screen: a sheet over the diff, like the palette. Everything on it saves as you change it.
+    fn settings_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let ui = self.settings_ui.as_ref()?;
+        let s = &self.settings;
+
+        let heading = |title: &'static str, hint: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme::faint()).child(title))
+                .child(div().text_size(px(11.5)).text_color(theme::dim()).child(hint))
+        };
+
+        // ── appearance: one card per theme, "match system" first
+        let current = theme::preset();
+        let cards = std::iter::once(None).chain(theme::Preset::ALL.into_iter().map(Some)).enumerate().map(|(i, choice)| {
+            let selected = match choice {
+                None => self.follow_system,
+                Some(p) => !self.follow_system && current == p,
+            };
+            let (name, preview) = match choice {
+                None => (
+                    "Match system",
+                    // Half light, half dark: it follows whichever the OS is using.
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .child(Self::theme_preview(theme::Preset::Light.palette().swatch()))
+                        .child(Self::theme_preview(theme::Preset::Dark.palette().swatch())),
+                ),
+                Some(p) => (p.name(), div().flex_1().min_w_0().flex().child(Self::theme_preview(p.palette().swatch()))),
+            };
+            div()
+                .id(("theme-card", i))
+                .w(px(152.))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .p(px(6.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(if selected { theme::accent() } else { theme::border() })
+                .when(selected, |d| d.bg(theme::accent().opacity(0.08)))
+                .cursor_pointer()
+                .hover(|d| d.border_color(theme::dim()))
+                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.choose_theme(choice, cx)))
+                .child(div().flex().rounded(px(6.)).overflow_hidden().border_1().border_color(theme::border()).child(preview))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(2.))
+                        .text_size(px(12.))
+                        .child(div().flex_1().child(name))
+                        .when(selected, |d| d.child(div().size(px(7.)).rounded_full().bg(theme::accent()))),
+                )
+        });
+        let cards: Vec<_> = cards.collect();
+
+        // ── ignored files
+        let on = s.show_ignored;
+        let switch = div()
+            .id("show-ignored-switch")
+            .w(px(36.))
+            .h(px(20.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(2.))
+            .rounded_full()
+            .cursor_pointer()
+            .bg(if on { theme::accent() } else { theme::border() })
+            .when(on, |d| d.justify_end())
+            .child(div().size(px(16.)).rounded_full().bg(gpui::hsla(0., 0., 1., 1.)))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_show_ignored(!on, cx)));
+
+        let patterns = s.ignore.iter().enumerate().map(|(i, pattern)| {
+            let n = self.matches_of(pattern);
+            div()
+                .id(("pattern", i))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(30.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .hover(|d| d.bg(theme::hover_wash()))
+                .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(12.5)).child(pattern.clone()))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(if n > 0 { theme::dim() } else { theme::faint() })
+                        .child(match n {
+                            0 => "nothing here".to_string(),
+                            1 => "1 file here".to_string(),
+                            n => format!("{n} files here"),
+                        }),
+                )
+                .child(
+                    div()
+                        .id(("pattern-remove", i))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_color(theme::dim())
+                        .hover(|d| d.bg(theme::rem_fg().opacity(0.16)).text_color(theme::rem_fg()))
+                        .child("\u{d7}")
+                        .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.remove_ignore(i, cx))),
+                )
+        });
+        let patterns: Vec<_> = patterns.collect();
+
+        let draft_empty = ui.draft.trim().is_empty();
+        let input = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(32.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::accent().opacity(0.6))
+                    .font_family(MONO)
+                    .text_size(px(12.5))
+                    .child(if ui.draft.is_empty() {
+                        div().text_color(theme::faint()).child("Add a pattern:  *.snap   dist/   docs/generated/**")
+                    } else {
+                        div().child(format!("{}\u{258f}", ui.draft))
+                    }),
+            )
+            .child(
+                button("add-pattern", "Add", if draft_empty { theme::faint() } else { theme::accent() })
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.submit_ignore_draft(cx))),
+            );
+
+        let saved_to = match &self.settings_path_label() {
+            Some(path) => format!("Saved automatically to {path}"),
+            None => "Not saved: no home directory".to_string(),
+        };
+
+        let body = div()
+            .id("settings-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&ui.scroll)
+            .flex()
+            .flex_col()
+            .gap(px(26.))
+            .p(px(22.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(heading("COLOR THEME", "Match your system, or pin one. Applies immediately."))
+                    .child(div().flex().flex_wrap().gap(px(10.)).children(cards)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(div().flex_1().child(heading("DIFF LAYOUT", "Unified stacks old and new; split puts them side by side.")))
+                    .child(self.layout_toggle(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(heading("IGNORED FILES", "Lockfiles and generated files that bury the changes worth reading."))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().text_size(px(13.)).child("Show ignored files"))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::dim())
+                                            .child("Off: they're left out of the diff, the file tree, search and the totals. The header says how many are hidden."),
+                                    ),
+                            )
+                            .child(switch),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .p(px(4.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::panel())
+                            .children(patterns)
+                            .when(s.ignore.is_empty(), |d| {
+                                d.child(div().px(px(10.)).py(px(8.)).text_color(theme::dim()).child("No patterns: every changed file is shown."))
+                            }),
+                    )
+                    .child(input)
+                    .child(
+                        div().flex().items_center().gap(px(10.)).child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.))
+                                .text_color(theme::faint())
+                                .child("Like .gitignore: `*.lock` matches at any depth, `dist/` a whole directory, `docs/gen/*.md` is from the repo root."),
+                        )
+                        .child(
+                            button("reset-ignore", "Reset list", theme::dim())
+                                .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.reset_ignore(cx))),
+                        ),
+                    ),
+            );
+
+        let backdrop = match theme::mode() {
+            theme::Mode::Dark => gpui::hsla(0., 0., 0., 0.50),
+            theme::Mode::Light => gpui::hsla(0.6, 0.2, 0.2, 0.30),
+        };
+        Some(
+            div()
+                .id("settings-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .justify_center()
+                .py(px(48.))
+                .bg(backdrop)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _w, cx| this.close_settings(cx)))
+                .child(
+                    div()
+                        .id("settings-box")
+                        .w(px(720.))
+                        .max_h_full()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(12.))
+                        .bg(theme::raised())
+                        .border_1()
+                        .border_color(theme::border())
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .h(px(50.))
+                                .px(px(22.))
+                                .border_b_1()
+                                .border_color(theme::border())
+                                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
+                                .child(div().flex_1())
+                                .child(kbd("esc")),
+                        )
+                        .child(body)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h(px(30.))
+                                .px(px(22.))
+                                .border_t_1()
+                                .border_color(theme::border())
+                                .text_size(px(11.))
+                                .text_color(theme::faint())
+                                .child(saved_to),
+                        ),
+                ),
+        )
     }
 
     fn search_button(&self, cx: &mut Context<Self>) -> impl IntoElement {

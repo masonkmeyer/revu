@@ -9,32 +9,28 @@ use gpui::{
     App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px,
     size,
 };
-use revu_core::{Repo, Review};
+use revu_core::{Repo, Review, Settings};
 
 actions!(revu, [Quit]);
 
 fn usage() -> ! {
-    eprintln!("usage: revu-app [REPO_DIR] [--base REF] [--head REF] [--split] [--theme light|dark]");
+    let themes: Vec<_> = theme::Preset::ALL.iter().map(|p| p.id()).collect();
+    eprintln!("usage: revu-app [REPO_DIR] [--base REF] [--head REF] [--split] [--theme {}]", themes.join("|"));
+    eprintln!("settings are saved in {}", Settings::default_path().map_or("(no home directory)".into(), |p| p.display().to_string()));
     std::process::exit(2)
 }
 
 fn main() -> Result<()> {
     let (mut dir, mut base, mut head) = (".".to_string(), None, None);
-    let mut layout = app::Layout::Unified;
+    let mut layout = None;
     let mut theme_override = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--base" => base = Some(args.next().unwrap_or_else(|| usage())),
             "--head" => head = Some(args.next().unwrap_or_else(|| usage())),
-            "--split" => layout = app::Layout::Split,
-            "--theme" => {
-                theme_override = Some(match args.next().as_deref() {
-                    Some("light") => theme::Mode::Light,
-                    Some("dark") => theme::Mode::Dark,
-                    _ => usage(),
-                })
-            }
+            "--split" => layout = Some(app::Layout::Split),
+            "--theme" => theme_override = Some(args.next().and_then(|id| theme::Preset::from_id(&id)).unwrap_or_else(|| usage())),
             "-h" | "--help" => usage(),
             _ => dir = a,
         }
@@ -44,6 +40,10 @@ fn main() -> Result<()> {
     let repo = Repo::discover(&dir)?;
     let review = Review::load(repo, base.as_deref(), head.as_deref(), 3)?;
     let store = review.store().context("couldn't open the comment store")?;
+    // A bad or missing settings file never stops the app: it starts on defaults and says why.
+    let settings_path = Settings::default_path();
+    let (settings, settings_warning) = settings_path.as_deref().map_or((Settings::default(), None), Settings::load);
+    let launch = app::Launch { settings, settings_path, settings_warning, layout, theme: theme_override };
 
     Application::new().run(move |cx: &mut App| {
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -66,7 +66,7 @@ fn main() -> Result<()> {
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| app::ReviewApp::new(review, store, layout, theme_override, window, cx)),
+            |window, cx| cx.new(|cx| app::ReviewApp::new(review, store, launch, window, cx)),
         )
         .unwrap();
         cx.activate(true);

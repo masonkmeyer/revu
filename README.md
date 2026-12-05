@@ -70,9 +70,19 @@ re-found (`moved`) or flagged `outdated` instead of silently pointing at the wro
 ## The viewer (`revu-app`)
 
 ```sh
-cargo run -p revu-app -- /path/to/repo [--base main] [--head my-branch] [--split] [--theme light|dark]
+cargo run -p revu-app -- /path/to/repo [--base main] [--head my-branch] [--split] [--theme dracula]
 ```
 
+- **Settings** (⌘, or the header button): theme cards with a live preview, diff layout, and **ignored files**.
+  Everything saves as you change it to `~/.config/revu/settings.json` (or `$XDG_CONFIG_HOME/revu/`), and a
+  missing or broken file just means defaults, with a note in the status bar.
+  Ignored files are left out of the diff, the file tree, search, comment counts and the commit chips' line totals,
+  and the header says how many are hidden (`3 ignored hidden`; click it to show them, tagged `ignored`, or hide
+  them again). If a hidden file holds an open comment, the header says so. Patterns are gitignore-style:
+  `*.lock` matches a name at any depth, `dist/` a directory, `docs/gen/*.md` is from the repo root, `**` crosses
+  directories. The defaults are lockfiles (`*.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum`) and minified
+  `*.min.js` / `*.min.css`; the settings list shows how many files in this diff each pattern matches. The
+  patterns are global, not per repository, and apply to the viewer only (the `revu` CLI still lists every file).
 - **Provenance gutter**: a colored bar on every added line, one hue per branch commit. Hover a line and the
   status bar names the commit, who/what wrote it, and when.
 - **⌘K palette**: one search over everything: **comments** (by text, file, author, kind or status:
@@ -92,10 +102,18 @@ cargo run -p revu-app -- /path/to/repo [--base main] [--head my-branch] [--split
   Bash, CSS, HTML. Each file is parsed whole (base and head), so block comments and multi-line strings color
   correctly even when the diff shows only part of them. Colors live in `theme::syntax` (`crates/revu-app/src/theme.rs`);
   add a language in `crates/revu-core/src/syntax.rs`. Unknown or huge files (>400KB) just draw plain.
+- **Reveal more context**: every gap between hunks has a bar with **↑ / ↓** arrows that show 20 more lines above the
+  next change or below the previous one (a gap of 20 or fewer opens in one click, and the end of the file gets a
+  "N more lines" bar). **Click a file's header** to see the whole file with the changes inline; click it again to go
+  back to just the changes. Revealed lines are ordinary lines: syntax-colored, selectable, and commentable. It works
+  in the commit view too, and in split layout. Revealed context belongs to the view it was revealed in, so switching
+  commits starts fresh. The logic is `FileDiff::reveal` / `reveal_all` in core (fuzz-tested against `git`-style diffs).
 - **Word-level highlights** inside changed lines, layered over the syntax colors.
-- **Light and dark themes**: starts in your macOS appearance and follows it live; the **Light | Dark**
-  switch in the header (or `t`) pins your choice for that session, and `--theme` pins it at launch. Every color
-  is a function of the mode in `theme.rs`, so tuning a palette is one file. The choice isn't saved between runs.
+- **Themes**: Dark, Light, Dracula, Nord, Solarized Dark and Solarized Light, or **Match system** (the default),
+  which follows macOS live. Pick one in settings, the ⌘K palette (`Theme: …`), or with the **Light | Dark** switch
+  in the header (or `t`; choosing the side you're already on keeps your preset). `--theme <id>` pins one for a single
+  run without saving it. Every color is a field of a `Palette` in `theme.rs`, so a new preset is one table entry
+  plus a variant; a unit test checks each preset's text, diff and syntax colors for contrast.
 - **Unified or split (side-by-side)**: toggle in the header, press `s`, or start with `--split`. Removed lines
   pair with their replacements, and a **ribbon** across the center gutter joins each removed block to where it
   landed (red where it leaves, green where it arrives): a 1-line change that became 3 fans out, 3 lines

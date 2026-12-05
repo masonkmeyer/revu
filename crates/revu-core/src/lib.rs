@@ -10,12 +10,14 @@ pub mod intraline;
 pub mod provenance;
 pub mod review;
 pub mod search;
+pub mod settings;
 pub mod syntax;
 pub mod tree;
 
 pub use comments::{Author, Comment, Kind, Location, Side, Status, Store};
-pub use diff::{DiffLine, FileDiff, FileStatus, Funnel, Hunk, LineKind, SplitRow};
+pub use diff::{DiffLine, FileDiff, FileStatus, Funnel, Grow, Hunk, LineKind, SplitRow};
 pub use git::{Range, Repo};
 pub use provenance::{CommitInfo, LineSource, Origin, Provenance};
 pub use review::{AgentComment, Explanation, Review};
+pub use settings::{LayoutPref, Settings};
 pub use syntax::{Span as SyntaxSpan, Token};

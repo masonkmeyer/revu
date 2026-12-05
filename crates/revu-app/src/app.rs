@@ -8,10 +8,14 @@ use gpui::{
 };
 use revu_core::comments::Store;
 use revu_core::review::human;
+use revu_core::git::split_lines;
+use revu_core::settings::THEME_SYSTEM;
 use revu_core::{
-    AgentComment, CommitInfo, FileDiff, Kind, LineSource, Location, Review, Side, SplitRow, Status, SyntaxSpan,
+    AgentComment, CommitInfo, FileDiff, Grow, Kind, LayoutPref, LineSource, Location, Review, Settings, Side, SplitRow, Status,
+    SyntaxSpan, syntax,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -28,6 +32,45 @@ pub enum Layout {
     Unified,
     /// Old on the left, new on the right.
     Split,
+}
+
+impl From<LayoutPref> for Layout {
+    fn from(l: LayoutPref) -> Self {
+        match l {
+            LayoutPref::Unified => Layout::Unified,
+            LayoutPref::Split => Layout::Split,
+        }
+    }
+}
+
+impl From<Layout> for LayoutPref {
+    fn from(l: Layout) -> Self {
+        match l {
+            Layout::Unified => LayoutPref::Unified,
+            Layout::Split => LayoutPref::Split,
+        }
+    }
+}
+
+/// How the app starts: the saved settings, plus anything the command line pins for this run.
+#[derive(Default)]
+pub struct Launch {
+    pub settings: Settings,
+    /// Where changes to settings are saved. `None` keeps them in memory only (tests).
+    pub settings_path: Option<PathBuf>,
+    /// Shown in the status bar if the settings file couldn't be read.
+    pub settings_warning: Option<String>,
+    /// `--split` and friends: wins over the saved layout for this run (and isn't saved).
+    pub layout: Option<Layout>,
+    /// `--theme`: wins over the saved theme for this run (and isn't saved).
+    pub theme: Option<theme::Preset>,
+}
+
+/// The open settings screen.
+pub struct SettingsState {
+    /// The ignore pattern being typed.
+    pub draft: String,
+    pub scroll: ScrollHandle,
 }
 
 /// A line range the reviewer has clicked on.
@@ -57,6 +100,8 @@ pub enum Row {
     File(usize),
     Hunk(usize, usize),
     Line(usize, usize, usize),
+    /// The unchanged lines after a file's last hunk, which can be revealed downward.
+    Tail(usize),
     /// Side-by-side: (file, hunk, the two cells and the ribbon slice joining them).
     Split(usize, usize, SplitRow),
     Thread(usize),
@@ -70,8 +115,23 @@ pub enum Row {
 /// Token spans per (file path, side); a missing entry means "draw plain".
 pub type SyntaxMap = HashMap<(String, Side), Vec<Vec<SyntaxSpan>>>;
 
+/// What a file's header and gap bars need to know beyond its diff.
+#[derive(Clone, Copy, Default)]
+pub struct FileInfo {
+    /// Lines in the file at head (0 when its text isn't available: nothing can be revealed).
+    pub total: u32,
+    /// The reviewer has revealed some of its context.
+    pub expanded: bool,
+    /// Matches an ignore pattern (so it's only on screen because ignored files are being shown).
+    pub ignored: bool,
+}
+
+/// How many hidden lines one click on an expand arrow reveals.
+pub const EXPAND_STEP: u32 = 20;
+
 pub struct Shared {
     pub files: Vec<FileDiff>,
+    pub info: Vec<FileInfo>,
     pub syntax: Rc<SyntaxMap>,
     /// A comment to draw attention to after jumping to it.
     pub flash: Option<String>,
@@ -105,7 +165,21 @@ pub struct ReviewApp {
     pub store: Store,
     pub mode: ViewMode,
     pub layout: Layout,
+    /// What's on screen: `view_files` minus whatever the ignore patterns hide.
     pub files: Vec<FileDiff>,
+    /// Every file the current view changed, hidden or not.
+    view_files: Vec<FileDiff>,
+    /// Paths in `view_files` that match an ignore pattern.
+    ignored: HashSet<String>,
+    pub settings: Settings,
+    settings_path: Option<PathBuf>,
+    pub settings_ui: Option<SettingsState>,
+    /// `files` as git produced them, before any context was revealed.
+    base_files: Vec<FileDiff>,
+    /// Head-side lines of each file in view (keyed by path), so hidden context can be shown.
+    text: HashMap<String, Rc<Vec<String>>>,
+    /// Paths whose context the reviewer has revealed.
+    expanded: HashSet<String>,
     origins: HashMap<String, Vec<LineSource>>,
     syntax: Rc<SyntaxMap>,
     comments: Vec<AgentComment>,
@@ -131,18 +205,16 @@ pub struct ReviewApp {
 }
 
 impl ReviewApp {
-    pub fn new(
-        review: Review,
-        store: Store,
-        layout: Layout,
-        theme_override: Option<theme::Mode>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        // Pinned by flag, else follow macOS. Must be set before any color is computed.
-        let follow_system = theme_override.is_none();
+    pub fn new(review: Review, store: Store, launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let Launch { settings, settings_path, settings_warning, layout, theme: theme_flag } = launch;
+        // A flag pins the theme for this run, else the saved choice does, else follow macOS.
+        // (An id we don't know, from a newer version's file, counts as "system".)
+        // Must be set before any color is computed.
+        let pinned = theme_flag.or_else(|| theme::Preset::from_id(&settings.theme));
+        let follow_system = pinned.is_none();
         let system_mode = theme::Mode::from_appearance(window.appearance());
-        theme::set_mode(theme_override.unwrap_or(system_mode));
+        theme::set_preset(pinned.unwrap_or(system_mode.preset()));
+        let layout = layout.unwrap_or(settings.layout.into());
         let colors = review
             .provenance
             .commits
@@ -150,10 +222,9 @@ impl ReviewApp {
             .enumerate()
             .map(|(i, c)| (c.sha.clone(), theme::commit_color(i)))
             .collect();
-        let commit_lines = review.lines_by_commit().unwrap_or_default();
         let focus = cx.focus_handle();
         window.focus(&focus);
-        let files = review.files.clone();
+        let view_files = review.files.clone();
         let head_label = if review.range.head_ref == "HEAD" {
             review.repo.current_branch().unwrap_or_else(|| review.range.head_sha[..7].to_string())
         } else {
@@ -164,17 +235,26 @@ impl ReviewApp {
             store,
             mode: ViewMode::Branch,
             layout,
-            files,
+            files: Vec::new(),
+            view_files,
+            ignored: HashSet::new(),
+            settings,
+            settings_path,
+            settings_ui: None,
+            base_files: Vec::new(),
+            text: HashMap::new(),
+            expanded: HashSet::new(),
             origins: HashMap::new(),
             syntax: Rc::new(HashMap::new()),
             comments: Vec::new(),
             colors,
-            commit_lines,
+            commit_lines: Vec::new(),
             sel: None,
             composer: None,
             hover: None,
             shared: Rc::new(Shared {
                 files: Vec::new(),
+                info: Vec::new(),
                 syntax: Rc::new(HashMap::new()),
                 flash: None,
                 rows: Vec::new(),
@@ -186,7 +266,7 @@ impl ReviewApp {
             }),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             focus,
-            error: None,
+            error: settings_warning,
             follow_system,
             system_mode,
             palette: None,
@@ -194,15 +274,14 @@ impl ReviewApp {
             collapsed: HashSet::new(),
             head_label,
         };
-        app.load_origins();
-        app.load_syntax();
+        app.refresh_commit_lines();
         app.reload_comments();
-        app.rebuild(false);
+        app.apply_filter();
 
         cx.observe_window_appearance(window, |this, window, cx| {
             this.system_mode = theme::Mode::from_appearance(window.appearance());
             if this.follow_system {
-                this.apply_theme(this.system_mode, cx);
+                this.apply_preset(this.system_mode.preset(), cx);
             }
         })
         .detach();
@@ -221,6 +300,63 @@ impl ReviewApp {
         app
     }
 
+    /// Where settings are saved, with the home directory shortened to `~`.
+    pub fn settings_path_label(&self) -> Option<String> {
+        let path = self.settings_path.as_ref()?.display().to_string();
+        let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+        Some(match home.and_then(|h| path.strip_prefix(&h).map(|rest| format!("~{rest}"))) {
+            Some(short) => short,
+            None => path,
+        })
+    }
+
+    /// Whether the ignore patterns keep `path` off screen right now.
+    pub fn hides(&self, path: &str) -> bool {
+        !self.settings.show_ignored && self.settings.is_ignored(path)
+    }
+
+    /// Ignored files in this view: hidden, or (with "show ignored" on) drawn but tagged.
+    pub fn ignored_count(&self) -> usize {
+        self.ignored.len()
+    }
+
+    /// Open comments sitting on files the patterns are hiding. The header counts them
+    /// separately so a hidden file can't quietly hold a conversation.
+    pub fn hidden_open_comments(&self) -> usize {
+        self.store.comments.iter().filter(|c| c.status == Status::Open && self.hides(&c.anchor.path)).count()
+    }
+
+    /// How many files of this view match `pattern` (for the settings list).
+    pub fn matches_of(&self, pattern: &str) -> usize {
+        let one = [pattern.to_string()];
+        self.view_files.iter().filter(|f| revu_core::settings::is_ignored(&one, f.path())).count()
+    }
+
+    /// Recompute what's on screen from the view's full file list: drop what the ignore patterns
+    /// hide, then reload everything that hangs off the list (blame, syntax, text, rows).
+    fn apply_filter(&mut self) {
+        let settings = &self.settings;
+        self.ignored = self.view_files.iter().filter(|f| settings.is_ignored(f.path())).map(|f| f.path().to_string()).collect();
+        let show = settings.show_ignored;
+        self.files = self.view_files.iter().filter(|f| show || !self.ignored.contains(f.path())).cloned().collect();
+        self.base_files = self.files.clone();
+        self.expanded.clear();
+        self.sel = None;
+        self.composer = None;
+        self.hover = None; // it described a line in the previous view
+        self.load_origins();
+        self.load_sources();
+        self.rebuild(false);
+        self.list.scroll_to(ListOffset::default());
+    }
+
+    /// Lines each branch commit contributed, not counting files that are hidden.
+    fn refresh_commit_lines(&mut self) {
+        let (settings, show) = (&self.settings, self.settings.show_ignored);
+        let lines = self.review.lines_by_commit_in(|path| show || !settings.is_ignored(path)).unwrap_or_default();
+        self.commit_lines = lines;
+    }
+
     fn load_origins(&mut self) {
         self.origins.clear();
         if self.mode != ViewMode::Branch {
@@ -233,24 +369,34 @@ impl ReviewApp {
         }
     }
 
-    /// Parse both versions of every file in view, so each diff line can be
-    /// colored from the context of its whole file (not just the line itself).
-    fn load_syntax(&mut self) {
+    /// Read both versions of every file in view. Each is parsed so diff lines can be
+    /// colored from the context of their whole file; the head side is also kept as
+    /// text, which is what "show more lines" reveals.
+    fn load_sources(&mut self) {
         let (old_rev, new_rev) = match &self.mode {
             ViewMode::Branch => (self.review.range.merge_base.clone(), self.review.range.head_sha.clone()),
             ViewMode::Commit(sha) => (format!("{sha}^1"), sha.clone()),
         };
         let mut map = SyntaxMap::new();
+        let mut text = HashMap::new();
         for f in self.files.iter().filter(|f| !f.binary) {
             for (side, rev, path) in [(Side::Old, &old_rev, &f.old_path), (Side::New, &new_rev, &f.new_path)] {
-                if let Some(path) = path
-                    && let Some(spans) = self.review.syntax_at(rev, path)
-                {
+                let Some(path) = path else { continue };
+                // The old side only matters for coloring, so skip reading what we can't color.
+                if side == Side::Old && !syntax::supports(path) {
+                    continue;
+                }
+                let Some(src) = self.review.text_at(rev, path) else { continue };
+                if let Some(spans) = syntax::highlight(path, &src) {
                     map.insert((f.path().to_string(), side), spans);
+                }
+                if side == Side::New {
+                    text.insert(f.path().to_string(), Rc::new(split_lines(&src)));
                 }
             }
         }
         self.syntax = Rc::new(map);
+        self.text = text;
     }
 
     fn reload_comments(&mut self) {
@@ -258,7 +404,7 @@ impl ReviewApp {
     }
 
     pub fn open_count(&self) -> usize {
-        self.store.comments.iter().filter(|c| c.status == Status::Open).count()
+        self.store.comments.iter().filter(|c| c.status == Status::Open && !self.hides(&c.anchor.path)).count()
     }
 
     /// Open comments on any file at or beneath `dir`.
@@ -345,13 +491,26 @@ impl ReviewApp {
                     }
                 }
             }
+            if !f.hunks.is_empty() && f.hidden(f.hunks.len(), self.total_lines(f)) > 0 {
+                rows.push(Row::Tail(fi));
+            }
         }
 
+        let info = self
+            .files
+            .iter()
+            .map(|f| FileInfo {
+                total: self.total_lines(f),
+                expanded: self.expanded.contains(f.path()),
+                ignored: self.ignored.contains(f.path()),
+            })
+            .collect();
         let top = self.list.logical_scroll_top();
         let spot = self.spot_at(top.item_ix);
         let n = rows.len();
         self.shared = Rc::new(Shared {
             files: self.files.clone(),
+            info,
             syntax: self.syntax.clone(),
             flash: self.flash.clone(),
             rows,
@@ -411,8 +570,8 @@ impl ReviewApp {
     }
 
     /// Switch palettes and repaint. Commit colors are cached per commit, so rebuild them too.
-    fn apply_theme(&mut self, mode: theme::Mode, cx: &mut Context<Self>) {
-        theme::set_mode(mode);
+    fn apply_preset(&mut self, preset: theme::Preset, cx: &mut Context<Self>) {
+        theme::set_preset(preset);
         self.colors = self
             .review
             .provenance
@@ -425,11 +584,45 @@ impl ReviewApp {
         cx.notify();
     }
 
-    /// The user's explicit choice: stop following the OS from here on.
+    /// The Light | Dark switch (and `t`): an explicit choice, so stop following the OS. Picking the
+    /// side you're already on keeps your preset (Dracula stays Dracula under "Dark").
     pub fn set_theme(&mut self, mode: theme::Mode, cx: &mut Context<Self>) {
         self.follow_system = false;
         if theme::mode() != mode {
-            self.apply_theme(mode, cx);
+            self.apply_preset(mode.preset(), cx);
+        }
+        self.save_theme_choice();
+    }
+
+    /// Pick a theme: `None` follows the OS appearance, `Some` pins a preset.
+    pub fn choose_theme(&mut self, choice: Option<theme::Preset>, cx: &mut Context<Self>) {
+        match choice {
+            None => {
+                self.follow_system = true;
+                self.apply_preset(self.system_mode.preset(), cx);
+            }
+            Some(preset) => {
+                self.follow_system = false;
+                if theme::preset() != preset {
+                    self.apply_preset(preset, cx);
+                }
+            }
+        }
+        self.save_theme_choice();
+        cx.notify();
+    }
+
+    fn save_theme_choice(&mut self) {
+        self.settings.theme = if self.follow_system { THEME_SYSTEM.into() } else { theme::preset().id().into() };
+        self.persist();
+    }
+
+    /// Write settings to disk. A failure shows in the status bar; the change still applies this run.
+    fn persist(&mut self) {
+        if let Some(path) = &self.settings_path
+            && let Err(e) = self.settings.save(path)
+        {
+            self.error = Some(format!("couldn't save settings: {e:#}"));
         }
     }
 
@@ -438,6 +631,8 @@ impl ReviewApp {
             return;
         }
         self.layout = layout;
+        self.settings.layout = layout.into();
+        self.persist();
         self.hover = None;
         // Row indices differ between layouts, so rebuild finds the same diff
         // position in the new rows rather than reusing the old scroll offset.
@@ -449,11 +644,8 @@ impl ReviewApp {
         if self.mode == mode {
             return;
         }
-        self.sel = None;
-        self.composer = None;
         self.error = None;
-        self.hover = None; // it described a line in the previous view
-        self.files = match &mode {
+        self.view_files = match &mode {
             ViewMode::Branch => self.review.files.clone(),
             ViewMode::Commit(sha) => match self.review.commit_diff(sha, 3) {
                 Ok((_, f)) => f,
@@ -464,10 +656,7 @@ impl ReviewApp {
             },
         };
         self.mode = mode;
-        self.load_origins();
-        self.load_syntax();
-        self.rebuild(false);
-        self.list.scroll_to(ListOffset::default());
+        self.apply_filter();
         cx.notify();
     }
 
@@ -476,6 +665,53 @@ impl ReviewApp {
             self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
             cx.notify();
         }
+    }
+
+    /// Lines `f` has at head, or 0 if we couldn't read it (then nothing is hidden).
+    fn total_lines(&self, f: &FileDiff) -> u32 {
+        self.text.get(f.path()).map_or(0, |t| t.len() as u32)
+    }
+
+    /// Reveal up to `n` lines of the gap above hunk `gap` of file `fi` (the gap after the last
+    /// hunk when `gap == hunks.len()`), growing the hunk on the `dir` side of it.
+    pub fn expand(&mut self, fi: usize, gap: usize, dir: Grow, n: u32, cx: &mut Context<Self>) {
+        let Some(f) = self.files.get_mut(fi) else { return };
+        let Some(text) = self.text.get(f.path()).cloned() else { return };
+        f.reveal(gap, dir, n, &text);
+        self.expanded.insert(f.path().to_string());
+        self.rebuild(true);
+        cx.notify();
+    }
+
+    /// The file header's click: show the whole file, or, if it's already all showing, go back
+    /// to just the changes.
+    pub fn toggle_full(&mut self, fi: usize, cx: &mut Context<Self>) {
+        // Mid-comment, the lines under the composer must stay put.
+        if self.composer.is_some() {
+            return;
+        }
+        let Some(f) = self.files.get_mut(fi) else { return };
+        let path = f.path().to_string();
+        let Some(text) = self.text.get(&path).cloned() else { return };
+        if f.hidden_total(text.len() as u32) > 0 {
+            f.reveal_all(&text);
+            self.expanded.insert(path);
+        } else if self.expanded.remove(&path) {
+            *f = self.base_files[fi].clone();
+            // A selection whose line just folded away would be invisible but still armed
+            // (its Comment bar hangs off the last selected line).
+            let shown = |s: &Sel| {
+                let end = s.range().1;
+                f.hunks.iter().flat_map(|h| &h.lines).any(|l| Some(end) == if s.side == Side::Old { l.old_lineno } else { l.new_lineno })
+            };
+            if self.sel.as_ref().is_some_and(|s| s.path == path && !shown(s)) {
+                self.sel = None;
+            }
+        } else {
+            return;
+        }
+        self.rebuild(true);
+        cx.notify();
     }
 
     pub fn click_line(&mut self, path: String, side: Side, no: u32, extend: bool, cx: &mut Context<Self>) {
@@ -560,6 +796,12 @@ impl ReviewApp {
         if m.platform && k.key == "k" {
             return self.toggle_palette(cx);
         }
+        if m.platform && k.key == "," {
+            return self.toggle_settings(cx);
+        }
+        if self.settings_ui.is_some() {
+            return self.settings_key(ev, cx);
+        }
         if self.palette.is_some() {
             return self.palette_key(ev, cx);
         }
@@ -615,6 +857,97 @@ impl ReviewApp {
         }
     }
 
+    // ── settings ────────────────────────────────────────────────────────────
+
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.palette = None;
+        if self.settings_ui.is_none() {
+            self.settings_ui = Some(SettingsState { draft: String::new(), scroll: ScrollHandle::new() });
+        }
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui = None;
+        cx.notify();
+    }
+
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_ui.is_some() {
+            self.close_settings(cx);
+        } else {
+            self.open_settings(cx);
+        }
+    }
+
+    /// Patterns or the show-ignored switch changed: save, then redo what's on screen.
+    fn ignore_changed(&mut self, cx: &mut Context<Self>) {
+        self.persist();
+        self.refresh_commit_lines();
+        self.apply_filter();
+        cx.notify();
+    }
+
+    pub fn set_show_ignored(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.settings.show_ignored != show {
+            self.settings.show_ignored = show;
+            self.ignore_changed(cx);
+        }
+    }
+
+    /// Add the pattern being typed in the settings screen.
+    pub fn submit_ignore_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(ui) = &mut self.settings_ui else { return };
+        let draft = std::mem::take(&mut ui.draft);
+        if self.settings.add_ignore(&draft) {
+            self.ignore_changed(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn remove_ignore(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.settings.ignore.len() {
+            self.settings.ignore.remove(ix);
+            self.ignore_changed(cx);
+        }
+    }
+
+    pub fn reset_ignore(&mut self, cx: &mut Context<Self>) {
+        self.settings.ignore = Settings::default().ignore;
+        self.ignore_changed(cx);
+    }
+
+    fn settings_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let m = k.modifiers;
+        let Some(ui) = &mut self.settings_ui else { return };
+        match k.key.as_str() {
+            // First Esc abandons what you were typing; the next closes the screen.
+            "escape" if ui.draft.is_empty() => return self.close_settings(cx),
+            "escape" => ui.draft.clear(),
+            "enter" => return self.submit_ignore_draft(cx),
+            "backspace" if m.platform => ui.draft.clear(),
+            "backspace" if m.alt => {
+                let trimmed = ui.draft.trim_end().len();
+                ui.draft.truncate(ui.draft[..trimmed].rfind(' ').map_or(0, |i| i + 1));
+            }
+            "backspace" => {
+                ui.draft.pop();
+            }
+            "v" if m.platform => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    ui.draft.push_str(&t.replace('\n', " "));
+                }
+            }
+            _ => match &k.key_char {
+                Some(s) if !m.platform && !m.control && s.chars().all(|c| !c.is_control()) => ui.draft.push_str(s),
+                _ => return,
+            },
+        }
+        cx.notify();
+    }
+
     // ── ⌘K palette ──────────────────────────────────────────────────────────
 
     pub fn toggle_palette(&mut self, cx: &mut Context<Self>) {
@@ -622,6 +955,7 @@ impl ReviewApp {
             self.close_palette(cx);
         } else {
             let sections = palette::search(self, "");
+            self.settings_ui = None;
             self.palette = Some(PaletteState { query: String::new(), selected: 0, sections, scroll: ScrollHandle::new() });
             cx.notify();
         }
@@ -719,12 +1053,11 @@ impl ReviewApp {
             Target::Comment(id) => self.goto_comment(&id, cx),
             Target::Commit(sha) => self.set_mode(ViewMode::Commit(sha), cx),
             Target::Cmd(c) => match c {
-                Cmd::ThemeSystem => {
-                    self.follow_system = true;
-                    self.apply_theme(self.system_mode, cx);
-                }
-                Cmd::ThemeLight => self.set_theme(theme::Mode::Light, cx),
-                Cmd::ThemeDark => self.set_theme(theme::Mode::Dark, cx),
+                Cmd::ThemeSystem => self.choose_theme(None, cx),
+                Cmd::Theme(preset) => self.choose_theme(Some(preset), cx),
+                Cmd::OpenSettings => self.open_settings(cx),
+                Cmd::ShowIgnored => self.set_show_ignored(true, cx),
+                Cmd::HideIgnored => self.set_show_ignored(false, cx),
                 Cmd::LayoutUnified => self.set_layout(Layout::Unified, cx),
                 Cmd::LayoutSplit => self.set_layout(Layout::Split, cx),
                 Cmd::CollapseAll => self.set_all_collapsed(true, cx),
@@ -848,7 +1181,7 @@ mod tests {
         tmp
     }
 
-    fn open(tmp: &tempfile::TempDir, cx: &mut TestAppContext, theme: theme::Mode) -> gpui::WindowHandle<ReviewApp> {
+    fn open(tmp: &tempfile::TempDir, cx: &mut TestAppContext, theme: theme::Preset) -> gpui::WindowHandle<ReviewApp> {
         let review = Review::load(Repo::discover(tmp.path()).unwrap(), Some("main"), None, 3).unwrap();
         let mut store = review.store().unwrap();
         let author = Author::Human { name: "Mason".into() };
@@ -856,7 +1189,8 @@ mod tests {
             .add(&review.repo, &review.range, "src/users.rs", Side::New, 1, 1, Kind::Confusion, "why a Vec<u32>?".into(), author)
             .unwrap();
         store.save().unwrap();
-        cx.add_window(|window, cx| ReviewApp::new(review, store, Layout::Unified, Some(theme), window, cx))
+        let launch = Launch { theme: Some(theme), ..Launch::default() };
+        cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx))
     }
 
     fn state(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext) -> (bool, String, Vec<String>) {
@@ -872,11 +1206,17 @@ mod tests {
             .unwrap()
     }
 
-    /// One test, because the theme is process-global: parallel tests would race on it.
+    /// The theme is process-global, so tests that open a window take turns.
+    fn one_window_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[gpui::test]
     fn palette_end_to_end(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
         let tmp = fixture();
-        let window = open(&tmp, cx, theme::Mode::Light);
+        let window = open(&tmp, cx, theme::Preset::Light);
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
         // Short enough that the diff must scroll: a list whose rows all fit clamps back to the top.
         cx.simulate_resize(gpui::size(px(900.), px(330.)));
@@ -956,5 +1296,347 @@ mod tests {
         assert_eq!(sel, n - 1, "up from the first result wraps to the last");
         cx.simulate_keystrokes("cmd-k");
         assert!(!state(&window, cx).0);
+    }
+
+    /// main: notes/long.txt (100 lines) and a small readme.
+    /// feat: one commit edits line 10 and adds notes/added.txt, a second edits line 60
+    ///       (so long.txt gets two hunks with a gap between).
+    fn long_fixture() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let body = |edit: &[usize]| {
+            (1..=100).map(|i| if edit.contains(&i) { format!("line {i} edited\n") } else { format!("line {i}\n") }).collect::<String>()
+        };
+        git(d, &["init", "-q", "-b", "main"]);
+        write(d, "notes/long.txt", &body(&[]));
+        write(d, "readme.txt", "hi\n");
+        git(d, &["add", "."]);
+        git(d, &["commit", "-qm", "base"]);
+        git(d, &["checkout", "-qb", "feat"]);
+        write(d, "notes/long.txt", &body(&[10]));
+        write(d, "notes/added.txt", "a\nb\nc\n");
+        git(d, &["add", "."]);
+        git(d, &["commit", "-qm", "edit near the top"]);
+        write(d, "notes/long.txt", &body(&[10, 60]));
+        git(d, &["commit", "-qam", "edit in the middle"]);
+        tmp
+    }
+
+    /// (hunk count, hidden lines, lines drawn for the file) for `path`.
+    fn shape(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext, path: &str) -> (usize, u32, usize) {
+        window
+            .update(cx, |app, _, _| {
+                let fi = app.files.iter().position(|f| f.path() == path).unwrap();
+                let f = &app.files[fi];
+                let drawn = f.hunks.iter().map(|h| h.lines.len()).sum();
+                (f.hunks.len(), f.hidden_total(app.shared.info[fi].total), drawn)
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn reveal_context_end_to_end(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = long_fixture();
+        let review = Review::load(Repo::discover(tmp.path()).unwrap(), Some("main"), None, 3).unwrap();
+        let store = review.store().unwrap();
+        let launch = Launch { theme: Some(theme::Preset::Light), ..Launch::default() };
+        let window = cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let path = "notes/long.txt";
+        let fi = window.update(cx, |app, _, _| app.files.iter().position(|f| f.path() == path).unwrap()).unwrap();
+        let has_tail = |window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext| {
+            window.update(cx, |app, _, _| app.shared.rows.iter().any(|r| matches!(r, Row::Tail(i) if *i == fi))).unwrap()
+        };
+
+        // `shape` is (hunks, hidden lines, lines drawn). As git gave it: edits at 10 and 60,
+        // each drawn as 6 context + 1 removed + 1 added. The hunks cover 7..=13 and 57..=63
+        // of the new file, so 6 lines hide above, 43 between and 37 below.
+        assert_eq!(shape(&window, cx, path), (2, 6 + 43 + 37, 16));
+        assert!(has_tail(&window, cx), "37 unseen lines after the last hunk get a bar of their own");
+
+        // ↑ on the second hunk: 20 lines appear above it.
+        window.update(cx, |app, _, cx| app.expand(fi, 1, Grow::Up, EXPAND_STEP, cx)).unwrap();
+        assert_eq!(shape(&window, cx, path), (2, 6 + 23 + 37, 36));
+        // ↓ on the first hunk's side of the same gap.
+        window.update(cx, |app, _, cx| app.expand(fi, 1, Grow::Down, EXPAND_STEP, cx)).unwrap();
+        assert_eq!(shape(&window, cx, path), (2, 6 + 3 + 37, 56));
+        // Revealing the last 3 closes the gap and the two hunks become one.
+        window.update(cx, |app, _, cx| app.expand(fi, 1, Grow::Up, u32::MAX, cx)).unwrap();
+        assert_eq!(shape(&window, cx, path), (1, 6 + 37, 59));
+        // Expanding the tail removes its bar.
+        window.update(cx, |app, _, cx| app.expand(fi, 1, Grow::Down, u32::MAX, cx)).unwrap();
+        assert!(!has_tail(&window, cx));
+
+        // The header toggle finishes the job, then goes back to just the changes.
+        // (The whole file is 100 lines on the new side, plus the 2 removed ones.)
+        window.update(cx, |app, _, cx| app.toggle_full(fi, cx)).unwrap();
+        assert_eq!(shape(&window, cx, path), (1, 0, 102));
+        window.update(cx, |app, _, cx| app.toggle_full(fi, cx)).unwrap();
+        assert_eq!(shape(&window, cx, path), (2, 6 + 43 + 37, 16), "back to exactly what git showed");
+        assert!(has_tail(&window, cx));
+        window.update(cx, |app, _, cx| app.toggle_full(fi, cx)).unwrap();
+        assert_eq!(shape(&window, cx, path), (1, 0, 102), "one click from the changes-only view shows everything");
+
+        // Revealed lines are real lines: you can comment on one. Folding the file
+        // away from under that selection drops it instead of leaving it armed.
+        window
+            .update(cx, |app, _, cx| {
+                app.click_line(path.into(), Side::New, 40, false, cx);
+                assert!(app.sel.is_some() && app.shared.rows.iter().any(|r| matches!(r, Row::SelectBar)));
+                app.click_line(path.into(), Side::New, 60, false, cx);
+                app.toggle_full(fi, cx);
+                assert!(app.sel.is_some(), "line 60 is still on screen after folding, so keep the selection");
+                app.toggle_full(fi, cx);
+                app.click_line(path.into(), Side::New, 40, false, cx);
+                app.toggle_full(fi, cx);
+                assert!(app.sel.is_none(), "line 40 folded away");
+            })
+            .unwrap();
+
+        // With a comment being written, the lines under it must not move.
+        window
+            .update(cx, |app, _, cx| {
+                app.toggle_full(fi, cx);
+                app.click_line(path.into(), Side::New, 40, false, cx);
+                app.start_composer(cx);
+                app.toggle_full(fi, cx);
+                assert!(app.composer.is_some(), "composer survives");
+                assert_eq!(app.files[fi].hunks.len(), 1, "and the file stays unfolded under it");
+                app.cancel_composer(cx);
+                app.cancel_composer(cx);
+            })
+            .unwrap();
+
+        // A file that is all new has nothing hidden, so its header has no toggle: clicking does nothing.
+        window
+            .update(cx, |app, _, cx| {
+                let added = app.files.iter().position(|f| f.path() == "notes/added.txt").expect("the added file is in the diff");
+                let before = app.files[added].clone();
+                assert_eq!(before.hidden_total(app.shared.info[added].total), 0);
+                app.toggle_full(added, cx);
+                assert_eq!(app.files[added], before);
+                assert!(!app.expanded.contains("notes/added.txt"), "a no-op click shouldn't mark it expanded");
+            })
+            .unwrap();
+
+        // In a single-commit view the same works against that commit's version of the file.
+        // Commit 2 only touched line 60, so its hunk is 57..=63 of a 100-line file.
+        window
+            .update(cx, |app, _, cx| {
+                let second = app.review.provenance.commits[1].sha.clone();
+                app.set_mode(ViewMode::Commit(second), cx);
+                assert!(app.expanded.is_empty(), "revealed context belongs to the view it was revealed in");
+            })
+            .unwrap();
+        assert_eq!(shape(&window, cx, path), (1, 56 + 37, 8));
+        // Indices belong to the view: here long.txt is the commit's only file, not the second of two.
+        let fi = window.update(cx, |app, _, _| app.files.iter().position(|f| f.path() == path).unwrap()).unwrap();
+        window.update(cx, |app, _, cx| app.toggle_full(fi, cx)).unwrap();
+        assert_eq!(shape(&window, cx, path), (1, 0, 101));
+        window
+            .update(cx, |app, _, _| {
+                // The commit's own text: line 10 carries the first commit's edit, line 60 this commit's.
+                let text = |n: u32| {
+                    let l = app.files[fi].hunks[0].lines.iter().find(|l| l.new_lineno == Some(n)).unwrap();
+                    (l.kind, l.text.clone())
+                };
+                assert_eq!(text(10), (revu_core::LineKind::Context, "line 10 edited".into()));
+                assert_eq!(text(60), (revu_core::LineKind::Added, "line 60 edited".into()));
+            })
+            .unwrap();
+    }
+
+    /// main: Cargo.toml, Cargo.lock, src/lib.rs.
+    /// feat: one commit edits all three (the lockfile by a lot), a second edits only src/lib.rs.
+    fn lock_fixture() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let lock = |n: usize| (0..n).map(|i| format!("pkg-{i} = 1.{i}\n")).collect::<String>();
+        git(d, &["init", "-q", "-b", "main"]);
+        write(d, "Cargo.toml", "[package]\nname = \"a\"\n");
+        write(d, "Cargo.lock", &lock(5));
+        write(d, "src/lib.rs", "fn one() {}\n");
+        git(d, &["add", "."]);
+        git(d, &["commit", "-qm", "base"]);
+        git(d, &["checkout", "-qb", "feat"]);
+        write(d, "Cargo.toml", "[package]\nname = \"a\"\nversion = \"1\"\n");
+        write(d, "Cargo.lock", &lock(25));
+        write(d, "src/lib.rs", "fn one() {}\nfn two() {}\n");
+        git(d, &["commit", "-qam", "add dependencies"]);
+        write(d, "src/lib.rs", "fn one() {}\nfn two() {}\nfn three() {}\n");
+        git(d, &["commit", "-qam", "more code"]);
+        tmp
+    }
+
+    fn paths(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext) -> Vec<String> {
+        window.update(cx, |app, _, _| app.files.iter().map(|f| f.path().to_string()).collect()).unwrap()
+    }
+
+    #[gpui::test]
+    fn settings_end_to_end(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = lock_fixture();
+        let cfg = tempfile::tempdir().unwrap();
+        let settings_path = cfg.path().join("revu/settings.json");
+        // A saved dark-purple theme, as an earlier run would have left it.
+        Settings { theme: "dracula".into(), ..Settings::default() }.save(&settings_path).unwrap();
+        let (settings, warning) = Settings::load(&settings_path);
+        assert!(warning.is_none());
+
+        let review = Review::load(Repo::discover(tmp.path()).unwrap(), Some("main"), None, 3).unwrap();
+        let mut store = review.store().unwrap();
+        // A comment on the lockfile, which the default patterns hide.
+        let author = Author::Human { name: "Mason".into() };
+        store.add(&review.repo, &review.range, "Cargo.lock", Side::New, 3, 3, Kind::Question, "why this version?".into(), author).unwrap();
+        store.save().unwrap();
+        let launch = Launch { settings, settings_path: Some(settings_path.clone()), ..Launch::default() };
+        let window = cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(900.), px(600.)));
+        cx.run_until_parked();
+        let saved = || Settings::load(&settings_path).0;
+
+        // The saved theme is what the app starts in, and starting doesn't rewrite the file.
+        assert_eq!(theme::preset(), theme::Preset::Dracula);
+        assert_eq!(saved().theme, "dracula");
+
+        // Lockfiles are hidden everywhere: diff, header counts, commit chips, search.
+        assert_eq!(paths(&window, cx), ["Cargo.toml", "src/lib.rs"]);
+        let (ignored, open, hidden_comments, lines, found) = window
+            .update(cx, |app, _, _| {
+                let hits = palette::search(app, "/lock");
+                (
+                    app.ignored_count(),
+                    app.open_count(),
+                    app.hidden_open_comments(),
+                    app.commit_lines.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+                    hits.iter().flat_map(|s| &s.hits).map(|h| h.title.clone()).collect::<Vec<_>>(),
+                )
+            })
+            .unwrap();
+        assert_eq!((ignored, open, hidden_comments), (1, 0, 1), "a hidden file's comment isn't counted as visible, but is flagged");
+        assert_eq!(lines, [1 + 1, 1], "commit 1 added a toml line and a lib line (not the lockfile's 20); commit 2 added a lib line");
+        assert!(found.is_empty(), "search doesn't offer hidden files: {found:?}");
+
+        // Show ignored: the file appears, tagged, with its lines counted, and the choice is saved.
+        window.update(cx, |app, _, cx| app.set_show_ignored(true, cx)).unwrap();
+        assert_eq!(paths(&window, cx), ["Cargo.lock", "Cargo.toml", "src/lib.rs"]);
+        window
+            .update(cx, |app, _, _| {
+                assert!(app.shared.info[0].ignored && !app.shared.info[1].ignored);
+                assert_eq!((app.open_count(), app.hidden_open_comments()), (1, 0));
+                assert_eq!(app.commit_lines.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [20 + 1 + 1, 1]);
+                assert!(palette::search(app, "/lock").iter().flat_map(|s| &s.hits).any(|h| h.title == "Cargo.lock"));
+            })
+            .unwrap();
+        assert!(saved().show_ignored);
+
+        // In a single-commit view the same rules apply.
+        window.update(cx, |app, _, cx| app.set_show_ignored(false, cx)).unwrap();
+        window
+            .update(cx, |app, _, cx| {
+                let first = app.review.provenance.commits[0].sha.clone();
+                app.set_mode(ViewMode::Commit(first), cx);
+            })
+            .unwrap();
+        assert_eq!(paths(&window, cx), ["Cargo.toml", "src/lib.rs"]);
+        window.update(cx, |app, _, cx| app.set_mode(ViewMode::Branch, cx)).unwrap();
+
+        // The settings screen: ⌘, opens it, typing fills the pattern box, Enter adds it.
+        cx.simulate_keystrokes("cmd-,");
+        assert!(window.update(cx, |app, _, _| app.settings_ui.is_some()).unwrap(), "cmd-, opens settings");
+        cx.simulate_input("*.toml");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(paths(&window, cx), ["src/lib.rs"], "the new pattern takes effect at once");
+        assert_eq!(saved().ignore.last().map(String::as_str), Some("*.toml"));
+        window
+            .update(cx, |app, _, _| {
+                assert_eq!(app.matches_of("*.toml"), 1);
+                assert_eq!(app.matches_of("*.lock"), 1);
+                assert_eq!(app.matches_of("*.nothing"), 0);
+                assert_eq!(app.settings_ui.as_ref().unwrap().draft, "", "the box empties once added");
+            })
+            .unwrap();
+
+        // Duplicates and blanks are ignored; Esc first clears a half-typed pattern, then closes.
+        cx.simulate_input("*.toml");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("   ");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(saved().ignore.iter().filter(|p| *p == "*.toml").count(), 1);
+        cx.simulate_input("half");
+        cx.simulate_keystrokes("escape");
+        assert!(window.update(cx, |app, _, _| app.settings_ui.as_ref().is_some_and(|u| u.draft.is_empty())).unwrap());
+        cx.simulate_keystrokes("escape");
+        assert!(window.update(cx, |app, _, _| app.settings_ui.is_none()).unwrap());
+
+        // Removing a pattern brings its files back; reset restores the defaults.
+        window
+            .update(cx, |app, _, cx| {
+                let ix = app.settings.ignore.iter().position(|p| p == "*.toml").unwrap();
+                app.remove_ignore(ix, cx);
+            })
+            .unwrap();
+        assert_eq!(paths(&window, cx), ["Cargo.toml", "src/lib.rs"]);
+        window.update(cx, |app, _, cx| {
+            app.settings.add_ignore("src/");
+            app.reset_ignore(cx);
+        })
+        .unwrap();
+        assert_eq!(saved().ignore, Settings::default().ignore);
+
+        // Theme choices save; "match system" saves too; layout is remembered.
+        window.update(cx, |app, _, cx| app.choose_theme(Some(theme::Preset::Nord), cx)).unwrap();
+        assert_eq!((theme::preset(), saved().theme.as_str()), (theme::Preset::Nord, "nord"));
+        window.update(cx, |app, _, cx| app.set_theme(theme::Mode::Dark, cx)).unwrap();
+        assert_eq!(theme::preset(), theme::Preset::Nord, "choosing the side you're already on keeps your preset");
+        window.update(cx, |app, _, cx| app.set_theme(theme::Mode::Light, cx)).unwrap();
+        assert_eq!((theme::preset(), saved().theme.as_str()), (theme::Preset::Light, "light"));
+        window.update(cx, |app, _, cx| app.choose_theme(None, cx)).unwrap();
+        assert_eq!(saved().theme, "system");
+        window.update(cx, |app, _, cx| app.set_layout(Layout::Split, cx)).unwrap();
+        assert_eq!(saved().layout, revu_core::LayoutPref::Split);
+
+        // A palette command picks a preset too.
+        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_input("solarized light");
+        cx.simulate_keystrokes("enter");
+        assert_eq!((theme::preset(), saved().theme.as_str()), (theme::Preset::SolarizedLight, "solarized-light"));
+    }
+
+    /// Flags win for one run without being written down, and a bad settings file doesn't stop the app.
+    #[gpui::test]
+    fn flags_override_settings_without_saving_them(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = lock_fixture();
+        let cfg = tempfile::tempdir().unwrap();
+        let settings_path = cfg.path().join("settings.json");
+        std::fs::write(&settings_path, r#"{ "theme": "nord", "layout": "split" }"#).unwrap();
+        let (settings, warning) = Settings::load(&settings_path);
+        let review = Review::load(Repo::discover(tmp.path()).unwrap(), Some("main"), None, 3).unwrap();
+        let store = review.store().unwrap();
+        let launch = Launch {
+            settings,
+            settings_path: Some(settings_path.clone()),
+            settings_warning: warning,
+            layout: Some(Layout::Unified),
+            theme: Some(theme::Preset::Light),
+        };
+        let window = cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        window.update(cx, |app, _, _| assert_eq!(app.layout, Layout::Unified)).unwrap();
+        assert_eq!(theme::preset(), theme::Preset::Light);
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), r#"{ "theme": "nord", "layout": "split" }"#, "untouched");
+
+        // An unknown theme id from a newer version quietly means "match system".
+        let (bad, none) = (Settings { theme: "from-the-future".into(), ..Settings::default() }, None::<String>);
+        let review = Review::load(Repo::discover(tmp.path()).unwrap(), Some("main"), None, 3).unwrap();
+        let store = review.store().unwrap();
+        let launch = Launch { settings: bad, settings_warning: none, ..Launch::default() };
+        let window = cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx));
+        window.update(cx, |app, _, _| assert!(app.follow_system)).unwrap();
     }
 }

@@ -127,14 +127,7 @@ impl Repo {
     pub fn file_lines_at(&self, rev: &str, path: &str) -> Option<Vec<String>> {
         let spec = format!("{rev}:{path}");
         let text = self.git(["show", &spec]).ok()?;
-        Some(text.split('\n').map(str::to_owned).collect::<Vec<_>>())
-            .map(|mut v| {
-                // A trailing newline yields a phantom empty last element.
-                if v.last().is_some_and(String::is_empty) {
-                    v.pop();
-                }
-                v
-            })
+        Some(split_lines(&text))
     }
 
     /// Where review state lives: `<git-common-dir>/revu`. Inside `.git`, so it
@@ -151,4 +144,14 @@ impl Repo {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "me".into())
     }
+}
+
+/// Split file text into lines the way a diff counts them: a trailing newline
+/// ends the last line rather than starting an empty one.
+pub fn split_lines(text: &str) -> Vec<String> {
+    let mut v: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    if v.last().is_some_and(String::is_empty) {
+        v.pop();
+    }
+    v
 }

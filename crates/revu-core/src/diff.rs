@@ -48,6 +48,15 @@ pub struct Hunk {
     pub lines: Vec<DiffLine>,
 }
 
+/// Which hunk a reveal grows into the unchanged lines between two hunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grow {
+    /// Extend the hunk *below* the gap upward (lines just above that hunk).
+    Up,
+    /// Extend the hunk *above* the gap downward (lines just under that hunk).
+    Down,
+}
+
 /// Where a split row sits inside one change chunk (a run of removed lines laid
 /// against the run of added lines that replaced them). The viewer uses this to
 /// draw a ribbon from the left block to the right block across the gutter.
@@ -73,6 +82,33 @@ pub struct SplitRow {
 }
 
 impl Hunk {
+    // Git numbers an empty side by the line *before* the change (`@@ -4,0 +5 @@`
+    // inserts after old line 4), so "first line covered" is start + 1 there.
+    // Everything below works in first/last terms to keep that quirk in one place.
+    fn old_first(&self) -> u32 {
+        self.old_start + u32::from(self.old_len == 0)
+    }
+
+    fn new_first(&self) -> u32 {
+        self.new_start + u32::from(self.new_len == 0)
+    }
+
+    /// Last line covered (`first - 1` when the side is empty). `first >= 1`, so no underflow.
+    fn old_end(&self) -> u32 {
+        self.old_first() + self.old_len - 1
+    }
+
+    fn new_end(&self) -> u32 {
+        self.new_first() + self.new_len - 1
+    }
+
+    /// Rewrite the header from first/len pairs, restoring git's empty-side convention.
+    fn set_span(&mut self, old_first: u32, old_len: u32, new_first: u32, new_len: u32) {
+        let start = |first: u32, len: u32| if len == 0 { first - 1 } else { first };
+        (self.old_start, self.old_len) = (start(old_first, old_len), old_len);
+        (self.new_start, self.new_len) = (start(new_first, new_len), new_len);
+    }
+
     /// Rows for a side-by-side view.
     ///
     /// Context lines appear on both sides. A run of removed lines is laid
@@ -152,6 +188,116 @@ impl FileDiff {
             .flat_map(|h| &h.lines)
             .filter(|l| l.kind == kind)
             .count()
+    }
+
+    // ── Revealing unchanged lines ───────────────────────────────────────────
+    //
+    // A diff only carries a few lines of context. The rest of the file is split
+    // into *gaps*: gap `g` is the unchanged stretch just above hunk `g`, and the
+    // last gap (`g == hunks.len()`) runs from the final hunk to the end of the
+    // file. `total` is the file's line count at head; pass 0 when the text isn't
+    // available and nothing is reported hidden.
+
+    /// Head-side line numbers (inclusive) that gap `g` hides, if any.
+    fn gap_span(&self, g: usize, total: u32) -> Option<(u32, u32)> {
+        let first = match g.checked_sub(1) {
+            Some(prev) => self.hunks.get(prev)?.new_end() + 1,
+            None => 1,
+        };
+        let last = self.hunks.get(g).map_or(total, |h| (h.new_first() - 1).min(total));
+        (first <= last).then_some((first, last))
+    }
+
+    /// How many lines gap `g` hides.
+    pub fn hidden(&self, g: usize, total: u32) -> u32 {
+        self.gap_span(g, total).map_or(0, |(first, last)| last - first + 1)
+    }
+
+    /// Lines hidden across the whole file. A file with no hunks (a pure rename,
+    /// a mode change) hides all of it.
+    pub fn hidden_total(&self, total: u32) -> u32 {
+        (0..=self.hunks.len()).map(|g| self.hidden(g, total)).sum()
+    }
+
+    /// Reveal up to `n` of the lines gap `g` hides, growing the hunk on one side
+    /// of it. `lines` is the head version of the file. Hunks whose gap closes
+    /// merge into one, so no two hunks ever touch.
+    pub fn reveal(&mut self, g: usize, dir: Grow, n: u32, lines: &[String]) {
+        let Some((first, last)) = self.gap_span(g, lines.len() as u32) else { return };
+        let n = n.min(last - first + 1);
+        if n == 0 {
+            return;
+        }
+        // Unchanged lines sit at the same offset on both sides; the hunk above
+        // the gap says what it is (before any hunk, the numbering still agrees).
+        let shift = g
+            .checked_sub(1)
+            .and_then(|prev| self.hunks.get(prev))
+            .map_or(0, |h| i64::from(h.new_end()) - i64::from(h.old_end()));
+        let context = |no: u32| context_line((i64::from(no) - shift) as u32, no, &lines[no as usize - 1]);
+        match dir {
+            Grow::Down => {
+                let Some(h) = g.checked_sub(1).and_then(|prev| self.hunks.get_mut(prev)) else { return };
+                h.lines.extend((first..first + n).map(context));
+                h.set_span(h.old_first(), h.old_len + n, h.new_first(), h.new_len + n);
+            }
+            Grow::Up => {
+                let Some(h) = self.hunks.get_mut(g) else { return };
+                h.lines.splice(0..0, (last + 1 - n..=last).map(context));
+                h.set_span(h.old_first() - n, h.old_len + n, h.new_first() - n, h.new_len + n);
+            }
+        }
+        self.merge_touching();
+    }
+
+    /// Show the whole file: every gap revealed, leaving a single hunk.
+    pub fn reveal_all(&mut self, lines: &[String]) {
+        let total = lines.len() as u32;
+        if self.hunks.is_empty() {
+            // Nothing changed in the text (a pure rename or mode change): the
+            // file is one hunk of context, numbered the same on both sides.
+            if total > 0 {
+                self.hunks.push(Hunk {
+                    old_start: 1,
+                    old_len: total,
+                    new_start: 1,
+                    new_len: total,
+                    section: String::new(),
+                    lines: (1..=total).map(|no| context_line(no, no, &lines[no as usize - 1])).collect(),
+                });
+            }
+            return;
+        }
+        // Each pass closes one gap, and closing a gap merges hunks, so this ends.
+        while let Some(g) = (0..=self.hunks.len()).find(|&g| self.hidden(g, total) > 0) {
+            self.reveal(g, if g < self.hunks.len() { Grow::Up } else { Grow::Down }, u32::MAX, lines);
+        }
+    }
+
+    fn merge_touching(&mut self) {
+        let mut i = 0;
+        while i + 1 < self.hunks.len() {
+            if self.hunks[i].new_end() + 1 != self.hunks[i + 1].new_first() {
+                i += 1;
+                continue;
+            }
+            let next = self.hunks.remove(i + 1);
+            let h = &mut self.hunks[i];
+            let (old_len, new_len) = (h.old_len + next.old_len, h.new_len + next.new_len);
+            h.lines.extend(next.lines);
+            h.set_span(h.old_first(), old_len, h.new_first(), new_len);
+        }
+    }
+}
+
+fn context_line(old: u32, new: u32, text: &str) -> DiffLine {
+    DiffLine {
+        kind: LineKind::Context,
+        old_lineno: Some(old),
+        new_lineno: Some(new),
+        text: text.to_string(),
+        no_newline: false,
+        highlights: Vec::new(),
     }
 }
 
@@ -416,5 +562,214 @@ rename to new name.rs
         assert_eq!(r.status, FileStatus::Renamed);
         assert_eq!(r.old_path.as_deref(), Some("old name.rs"));
         assert_eq!(r.new_path.as_deref(), Some("new name.rs"));
+    }
+
+    // ── revealing context ───────────────────────────────────────────────────
+
+    fn lines(n: u32) -> Vec<String> {
+        (1..=n).map(|i| format!("line {i}")).collect()
+    }
+
+    /// Diff `old` against `new` the way `git diff -U<ctx>` would, via `similar`.
+    fn diff_of(old: &[String], new: &[String], ctx: usize) -> FileDiff {
+        let join = |v: &[String]| v.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let body = similar::TextDiff::from_lines(&join(old), &join(new))
+            .unified_diff()
+            .context_radius(ctx)
+            .header("a/f", "b/f")
+            .to_string();
+        let mut files = parse_unified(&format!("diff --git a/f b/f\n{body}"));
+        files.pop().unwrap_or(FileDiff {
+            old_path: Some("f".into()),
+            new_path: Some("f".into()),
+            status: FileStatus::Modified,
+            binary: false,
+            hunks: Vec::new(),
+        })
+    }
+
+    /// Everything a reveal must preserve: numbers match the real files, headers
+    /// match their lines, and hunks never touch.
+    fn check(f: &FileDiff, old: &[String], new: &[String]) {
+        for h in &f.hunks {
+            let (mut o, mut n) = (h.old_first(), h.new_first());
+            for l in &h.lines {
+                if l.kind != LineKind::Added {
+                    assert_eq!(l.old_lineno, Some(o), "old numbering in {h:?}");
+                    assert_eq!(l.text, old[o as usize - 1], "old text at {o}");
+                    o += 1;
+                }
+                if l.kind != LineKind::Removed {
+                    assert_eq!(l.new_lineno, Some(n), "new numbering in {h:?}");
+                    assert_eq!(l.text, new[n as usize - 1], "new text at {n}");
+                    n += 1;
+                }
+            }
+            assert_eq!((o - h.old_first(), n - h.new_first()), (h.old_len, h.new_len), "header lengths of {h:?}");
+        }
+        for w in f.hunks.windows(2) {
+            assert!(w[0].new_end() + 1 < w[1].new_first(), "touching hunks: {w:?}");
+            assert!(w[0].old_end() + 1 < w[1].old_first(), "touching hunks: {w:?}");
+        }
+    }
+
+    fn changes(f: &FileDiff) -> Vec<(LineKind, String)> {
+        f.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind != LineKind::Context).map(|l| (l.kind, l.text.clone())).collect()
+    }
+
+    #[test]
+    fn reveal_grows_the_hunk_a_step_at_a_time() {
+        let old = lines(40);
+        let mut new = old.clone();
+        new[19] = "CHANGED".into(); // line 20
+        let mut f = diff_of(&old, &new, 3);
+        let total = 40;
+        // Hunk covers 17..=23: 16 hidden above, 17 below.
+        assert_eq!((f.hidden(0, total), f.hidden(1, total), f.hidden_total(total)), (16, 17, 33));
+
+        f.reveal(0, Grow::Up, 5, &new);
+        assert_eq!((f.hunks[0].old_start, f.hunks[0].new_start, f.hunks[0].new_len), (12, 12, 12));
+        assert_eq!(f.hunks[0].lines[0].text, "line 12");
+        assert_eq!(f.hidden(0, total), 11);
+
+        f.reveal(1, Grow::Down, 4, &new);
+        assert_eq!(f.hunks[0].lines.last().unwrap().text, "line 27");
+        assert_eq!(f.hidden(1, total), 13);
+        check(&f, &old, &new);
+
+        // Asking for more than is hidden stops at the file's edge; the lines
+        // merge into the hunk but there is still exactly one.
+        f.reveal(1, Grow::Down, 100, &new);
+        f.reveal(0, Grow::Up, 100, &new);
+        assert_eq!(f.hunks.len(), 1);
+        assert_eq!((f.hunks[0].new_start, f.hunks[0].new_len), (1, 40));
+        assert_eq!(f.hidden_total(total), 0);
+        check(&f, &old, &new);
+    }
+
+    #[test]
+    fn revealing_a_whole_gap_between_hunks_merges_them() {
+        let old = lines(60);
+        let mut new = old.clone();
+        new[4] = "A".into(); // line 5
+        new[34] = "B".into(); // line 35
+        let mut f = diff_of(&old, &new, 3);
+        assert_eq!(f.hunks.len(), 2);
+        // Hunks cover 2..=8 and 32..=38, so lines 9..=31 are hidden between them.
+        assert_eq!(f.hidden(1, 60), 23);
+
+        f.reveal(1, Grow::Down, 10, &new);
+        f.reveal(1, Grow::Up, 12, &new);
+        assert_eq!((f.hunks.len(), f.hidden(1, 60)), (2, 1), "one line left, so still two hunks");
+        check(&f, &old, &new);
+
+        f.reveal(1, Grow::Down, 1, &new);
+        // Gap indices shift when hunks merge: gap 1 is now the tail, lines 39..=60.
+        assert_eq!((f.hunks.len(), f.hidden(1, 60)), (1, 22), "gap closed, hunks merged");
+        assert_eq!((f.hunks[0].new_start, f.hunks[0].new_len), (2, 37));
+        check(&f, &old, &new);
+    }
+
+    #[test]
+    fn full_file_covers_both_sides_exactly() {
+        let old = lines(30);
+        let mut new = old.clone();
+        new.remove(10); // old line 11 gone: later numbers shift by one
+        new.insert(20, "inserted".into());
+        let mut f = diff_of(&old, &new, 3);
+        let before = changes(&f);
+        f.reveal_all(&new);
+        assert_eq!(f.hunks.len(), 1);
+        check(&f, &old, &new);
+        assert_eq!(changes(&f), before, "revealing context never touches the changes");
+        let side = |keep: LineKind| f.hunks[0].lines.iter().filter(|l| l.kind != keep).map(|l| l.text.clone()).collect::<Vec<_>>();
+        assert_eq!(side(LineKind::Added), old);
+        assert_eq!(side(LineKind::Removed), new);
+    }
+
+    #[test]
+    fn a_file_with_no_hunks_reveals_as_one_block_of_context() {
+        // A pure rename: git reports no hunks at all.
+        let new = lines(5);
+        let mut f = diff_of(&new, &new, 3);
+        assert!(f.hunks.is_empty());
+        assert_eq!(f.hidden_total(5), 5);
+        f.reveal_all(&new);
+        check(&f, &new, &new);
+        assert_eq!((f.hunks.len(), f.hunks[0].lines.len(), f.hidden_total(5)), (1, 5, 0));
+        // And with no text to show, it stays empty rather than inventing lines.
+        let mut empty = diff_of(&[], &[], 3);
+        empty.reveal_all(&[]);
+        assert!(empty.hunks.is_empty());
+    }
+
+    #[test]
+    fn without_the_text_nothing_is_hidden() {
+        // Binary or unreadable files pass total = 0: no buttons, and no way to index past the end.
+        let old = lines(40);
+        let mut new = old.clone();
+        new[19] = "x".into();
+        let mut f = diff_of(&old, &new, 3);
+        assert_eq!(f.hidden_total(0), 0);
+        let before = f.clone();
+        f.reveal(0, Grow::Up, 10, &[]);
+        f.reveal_all(&[]);
+        assert_eq!(f, before);
+    }
+
+    /// Random edits at random context sizes, then random reveals: the invariants hold after every step.
+    #[test]
+    fn fuzz_reveals_keep_numbering_exact() {
+        let mut seed = 0x5eed_u64;
+        let mut rnd = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let (mut multi_hunk, mut zero_context) = (0, 0);
+        for case in 0..400 {
+            let old = lines(rnd(70) as u32);
+            let mut new = old.clone();
+            for k in 0..=rnd(5) {
+                let at = rnd(new.len() + 1);
+                match rnd(3) {
+                    0 if at < new.len() => drop(new.drain(at..(at + 1 + rnd(4)).min(new.len()))),
+                    1 => new.splice(at..at, (0..=rnd(3)).map(|j| format!("new {case}.{k}.{j}"))).for_each(drop),
+                    _ if at < new.len() => new[at] = format!("edit {case}.{k}"),
+                    _ => {}
+                }
+            }
+            let ctx = rnd(5);
+            let total = new.len() as u32;
+            let mut f = diff_of(&old, &new, ctx);
+            let changed = changes(&f);
+            check(&f, &old, &new);
+            multi_hunk += usize::from(f.hunks.len() > 1);
+            zero_context += usize::from(ctx == 0 && !f.hunks.is_empty());
+
+            for _ in 0..8 {
+                let g = rnd(f.hunks.len() + 1);
+                let dir = if rnd(2) == 0 { Grow::Up } else { Grow::Down };
+                let n = [1, 3, 20, u32::MAX][rnd(4)];
+                let (hidden, all) = (f.hidden(g, total), f.hidden_total(total));
+                let valid = match dir {
+                    Grow::Up => g < f.hunks.len(),
+                    Grow::Down => g > 0,
+                };
+                f.reveal(g, dir, n, &new);
+                let took = if valid { n.min(hidden) } else { 0 };
+                assert_eq!(f.hidden_total(total), all - took, "case {case}: {dir:?} gap {g} by {n}");
+                check(&f, &old, &new);
+                assert_eq!(changes(&f), changed, "case {case}");
+            }
+
+            f.reveal_all(&new);
+            check(&f, &old, &new);
+            assert_eq!(f.hidden_total(total), 0, "case {case}");
+            if !f.hunks.is_empty() {
+                assert_eq!(f.hunks.len(), 1, "case {case}");
+            }
+        }
+        // Guard against a vacuous fuzz: it must actually reach the interesting shapes.
+        assert!(multi_hunk > 60 && zero_context > 30, "only {multi_hunk} multi-hunk / {zero_context} zero-context cases");
     }
 }

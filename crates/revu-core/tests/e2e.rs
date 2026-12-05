@@ -173,3 +173,49 @@ fn history_commit_diff_and_word_highlights() {
     let lib = r.file("lib.rs").unwrap();
     assert!(lib.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Added).all(|l| l.highlights.is_empty()));
 }
+
+/// Context revealed on top of what `git diff` really emits still lines up with both
+/// versions of the file, for edits at the very start, middle and end.
+#[test]
+fn revealed_context_matches_both_versions_of_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let numbered = |f: &dyn Fn(u32) -> String| (1..=60).map(|i| format!("{}\n", f(i))).collect::<String>();
+    git(d, &["init", "-q", "-b", "main"]);
+    write(d, "big.txt", &numbered(&|i| format!("line {i}")));
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "base"]);
+
+    git(d, &["checkout", "-qb", "feat"]);
+    // Edit line 1, drop line 30, and append past line 60: three separate hunks.
+    let edited = numbered(&|i| format!("line {i}"))
+        .replacen("line 1\n", "FIRST\n", 1)
+        .replacen("line 30\n", "", 1)
+        + "tail\n";
+    write(d, "big.txt", &edited);
+    git(d, &["commit", "-qam", "edits"]);
+
+    let repo = Repo::discover(d).unwrap();
+    let review = Review::load(repo.clone(), Some("main"), None, 3).unwrap();
+    let old = repo.file_lines_at(&review.range.merge_base, "big.txt").unwrap();
+    let new = repo.file_lines_at(&review.range.head_sha, "big.txt").unwrap();
+    let mut f = review.file("big.txt").unwrap().clone();
+    let total = new.len() as u32;
+    assert_eq!(f.hunks.len(), 3);
+    assert!(f.hidden_total(total) > 0);
+
+    // One step into the first gap, then everything.
+    f.reveal(1, Grow::Up, 5, &new);
+    let first = &f.hunks[1].lines[0];
+    assert_eq!(first.new_lineno.map(|n| new[n as usize - 1].clone()), Some(first.text.clone()));
+    f.reveal_all(&new);
+
+    assert_eq!((f.hunks.len(), f.hidden_total(total)), (1, 0));
+    let h = &f.hunks[0];
+    let side = |keep: LineKind| h.lines.iter().filter(|l| l.kind != keep).map(|l| l.text.clone()).collect::<Vec<_>>();
+    assert_eq!(side(LineKind::Added), old, "old side is the whole base file");
+    assert_eq!(side(LineKind::Removed), new, "new side is the whole head file");
+    // Numbers are exact on both sides even after the deleted line shifted everything below it.
+    let past_deletion = h.lines.iter().find(|l| l.new_lineno == Some(40)).unwrap();
+    assert_eq!((past_deletion.old_lineno, past_deletion.text.as_str()), (Some(41), "line 41"));
+}

@@ -6,14 +6,17 @@
 //! `>` commands & settings, `/` files, `@` comments, `#` commits.
 
 use crate::app::ReviewApp;
+use crate::theme::Preset;
 use revu_core::search::{Match, fuzzy, fuzzy_path};
 use revu_core::{FileStatus, Kind, Origin, Status};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
+    OpenSettings,
     ThemeSystem,
-    ThemeLight,
-    ThemeDark,
+    Theme(Preset),
+    ShowIgnored,
+    HideIgnored,
     LayoutUnified,
     LayoutSplit,
     CollapseAll,
@@ -70,11 +73,18 @@ struct CmdSpec {
 }
 
 const COMMANDS: &[CmdSpec] = &[
+    CmdSpec { cmd: Cmd::OpenSettings, setting: false, title: "Open settings", keywords: "preferences options configure ignored files theme", shortcut: "\u{2318}," },
     CmdSpec { cmd: Cmd::ThemeSystem, setting: true, title: "Theme: Match system", keywords: "appearance auto automatic os", shortcut: "" },
-    CmdSpec { cmd: Cmd::ThemeLight, setting: true, title: "Theme: Light", keywords: "appearance light mode bright day", shortcut: "" },
-    CmdSpec { cmd: Cmd::ThemeDark, setting: true, title: "Theme: Dark", keywords: "appearance dark mode night", shortcut: "" },
+    CmdSpec { cmd: Cmd::Theme(Preset::Light), setting: true, title: "Theme: Light", keywords: "appearance light mode bright day", shortcut: "" },
+    CmdSpec { cmd: Cmd::Theme(Preset::Dark), setting: true, title: "Theme: Dark", keywords: "appearance dark mode night", shortcut: "" },
+    CmdSpec { cmd: Cmd::ShowIgnored, setting: true, title: "Show ignored files", keywords: "lock lockfile hidden generated minified filter", shortcut: "" },
+    CmdSpec { cmd: Cmd::HideIgnored, setting: true, title: "Hide ignored files", keywords: "lock lockfile hidden generated minified filter", shortcut: "" },
     CmdSpec { cmd: Cmd::LayoutUnified, setting: true, title: "Layout: Unified", keywords: "diff view inline single column", shortcut: "S" },
     CmdSpec { cmd: Cmd::LayoutSplit, setting: true, title: "Layout: Split", keywords: "diff view side by side two columns funnel", shortcut: "S" },
+    CmdSpec { cmd: Cmd::Theme(Preset::Dracula), setting: true, title: "Theme: Dracula", keywords: "appearance dark purple", shortcut: "" },
+    CmdSpec { cmd: Cmd::Theme(Preset::Nord), setting: true, title: "Theme: Nord", keywords: "appearance dark arctic blue", shortcut: "" },
+    CmdSpec { cmd: Cmd::Theme(Preset::SolarizedDark), setting: true, title: "Theme: Solarized Dark", keywords: "appearance dark teal", shortcut: "" },
+    CmdSpec { cmd: Cmd::Theme(Preset::SolarizedLight), setting: true, title: "Theme: Solarized Light", keywords: "appearance light cream warm", shortcut: "" },
     CmdSpec { cmd: Cmd::CollapseAll, setting: false, title: "Collapse all folders", keywords: "sidebar tree fold close", shortcut: "" },
     CmdSpec { cmd: Cmd::ExpandAll, setting: false, title: "Expand all folders", keywords: "sidebar tree unfold open", shortcut: "" },
     CmdSpec { cmd: Cmd::AllChanges, setting: false, title: "Show all changes", keywords: "branch back commit whole diff", shortcut: "" },
@@ -167,6 +177,9 @@ fn commands<'a>(app: &'a ReviewApp, q: &'a str) -> impl Iterator<Item = Hit> + '
         .filter(|c| match c.cmd {
             Cmd::AllChanges => app.mode != crate::app::ViewMode::Branch,
             Cmd::CommentOnSelection => app.sel.is_some(),
+            // Only offer the switch that does something.
+            Cmd::ShowIgnored => !app.settings.show_ignored && app.ignored_count() > 0,
+            Cmd::HideIgnored => app.settings.show_ignored && app.ignored_count() > 0,
             _ => true,
         })
         .filter_map(|c| {
@@ -180,11 +193,9 @@ fn commands<'a>(app: &'a ReviewApp, q: &'a str) -> impl Iterator<Item = Hit> + '
             if !strong_enough(q, m.score) {
                 return None;
             }
-            let mode = crate::theme::mode();
             let active = match c.cmd {
                 Cmd::ThemeSystem => app.follow_system,
-                Cmd::ThemeLight => !app.follow_system && mode == crate::theme::Mode::Light,
-                Cmd::ThemeDark => !app.follow_system && mode == crate::theme::Mode::Dark,
+                Cmd::Theme(p) => !app.follow_system && crate::theme::preset() == p,
                 Cmd::LayoutUnified => app.layout == crate::app::Layout::Unified,
                 Cmd::LayoutSplit => app.layout == crate::app::Layout::Split,
                 _ => false,
@@ -210,6 +221,7 @@ fn files(app: &ReviewApp, q: &str, cap: usize) -> Vec<Hit> {
         .review
         .files
         .iter()
+        .filter(|f| !app.hides(f.path()))
         .filter_map(|f| {
             let m = fuzzy_path(q, f.path()).filter(|m| strong_enough(q, m.score))?;
             Some(Hit {
@@ -228,7 +240,7 @@ fn files(app: &ReviewApp, q: &str, cap: usize) -> Vec<Hit> {
 }
 
 fn comments(app: &ReviewApp, q: &str, cap: usize) -> Vec<Hit> {
-    let mut all: Vec<_> = app.store.comments.iter().collect();
+    let mut all: Vec<_> = app.store.comments.iter().filter(|c| !app.hides(&c.anchor.path)).collect();
     if q.is_empty() {
         // Open comments, newest first: the ones most likely wanted.
         all.retain(|c| c.status == Status::Open);
