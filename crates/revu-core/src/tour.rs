@@ -22,7 +22,7 @@ Write a JSON file with this shape:
 Each stop must reference a file changed in this branch and a valid 1-based inclusive
 line range. Use side "old" for removed code (merge-base lines), "new" for head lines.
 Import it with `revu tour import <file.json>` using the same -C, --base and --head
-options as the review. This records the reviewed commits and makes it appear in the app.
+(or --pr) options as the review. This records the reviewed commits and makes it appear in the app.
 The import replaces the branch's previous tour. The app does not call an LLM itself.
 "#;
 

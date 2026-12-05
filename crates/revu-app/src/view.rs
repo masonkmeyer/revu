@@ -304,26 +304,20 @@ fn split_row(
 
 /// This row's slice of the ribbon joining a removed block to its replacement.
 fn ribbon(f: Funnel) -> gpui::Canvas<()> {
-    use gpui::{PathBuilder, canvas, linear_color_stop, linear_gradient, point};
+    use gpui::{ContentMask, PathBuilder, canvas, linear_color_stop, linear_gradient, point};
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _cx| {
-            let Some(ys) = funnel::bottom_edge(f, LINE_H) else { return };
-            let n = funnel::SAMPLES;
-            let x = |i: usize| bounds.origin.x + bounds.size.width * (i as f32 / n as f32);
-
-            // Slices from neighbouring rows overlap by half a pixel so no seam shows between them.
-            let top = bounds.origin.y - if f.row > 0 { px(0.5) } else { px(0.) };
-            let low = |y: f32| bounds.origin.y + px(y) + if y >= LINE_H - 0.01 { px(0.5) } else { px(0.) };
-
+            let Some(curve) = funnel::bottom_edge(f, LINE_H) else { return };
+            let [left, control_a, control_b, right] = curve.map(|(x, y)| {
+                point(bounds.origin.x + bounds.size.width * x, bounds.origin.y + px(y))
+            });
+            let top = bounds.origin.y - px(f.row as f32 * LINE_H);
             let mut fill = PathBuilder::fill();
-            fill.move_to(point(x(0), top));
-            for i in 1..=n {
-                fill.line_to(point(x(i), top));
-            }
-            for i in (0..=n).rev() {
-                fill.line_to(point(x(i), low(ys[i])));
-            }
+            fill.move_to(point(left.x, top));
+            fill.line_to(point(right.x, top));
+            fill.line_to(right);
+            fill.cubic_bezier_to(left, control_b, control_a);
             fill.close();
 
             // Red where it leaves the removed block, green where it lands: a change shows both.
@@ -335,24 +329,20 @@ fn ribbon(f: Funnel) -> gpui::Canvas<()> {
                 (false, _) => (gpui::solid_background(theme::ribbon_add()), theme::add_fg().opacity(0.6)),
                 (_, false) => (gpui::solid_background(theme::ribbon_rem()), theme::rem_fg().opacity(0.6)),
             };
-            if let Ok(path) = fill.build() {
-                window.paint_path(path, paint);
-            }
-
-            // A crisp line along the curved edge, wherever it runs through the interior of this row.
-            let mut stroke = PathBuilder::stroke(px(1.));
-            let mut pen_down = false;
-            for i in 0..=n {
-                let inside = ys[i] > 0.05 && ys[i] < LINE_H - 0.05;
-                let boundary_step = i > 0 && (ys[i] - ys[i - 1]).abs() > 0.05;
-                if inside || (pen_down && boundary_step) {
-                    let p = point(x(i), bounds.origin.y + px(ys[i]));
-                    if pen_down { stroke.line_to(p) } else { stroke.move_to(p); pen_down = true }
+            // Clip the complete curve, rather than rebuilding its edge at each row boundary.
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if let Ok(path) = fill.build() {
+                    window.paint_path(path, paint);
                 }
-            }
-            if pen_down && let Ok(path) = stroke.build() {
-                window.paint_path(path, edge);
-            }
+                if f.left_len != f.right_len {
+                    let mut stroke = PathBuilder::stroke(px(1.));
+                    stroke.move_to(left);
+                    stroke.cubic_bezier_to(right, control_a, control_b);
+                    if let Ok(path) = stroke.build() {
+                        window.paint_path(path, edge);
+                    }
+                }
+            });
         },
     )
 }
@@ -519,7 +509,7 @@ fn thread_card(ix: usize, shared: &Shared, ci: usize, app: &WeakEntity<ReviewApp
                 .when_some(location_tag, |d, (t, col)| d.child(pill(t, col)))
                 .child(div().flex_1())
                 .child(
-                    button(("resolve", ix), if resolved { "Reopen" } else { "Resolve" }, theme::dim()).on_click(
+                    button(("resolve", ix), if c.remote_url.is_some() { if resolved { "Reopen locally" } else { "Resolve locally" } } else if resolved { "Reopen" } else { "Resolve" }, theme::dim()).on_click(
                         move |_ev: &ClickEvent, _w, cx| {
                             let id = id.clone();
                             app.update(cx, |this, cx| this.toggle_resolved(&id, cx)).ok();
@@ -528,6 +518,11 @@ fn thread_card(ix: usize, shared: &Shared, ci: usize, app: &WeakEntity<ReviewApp
                 ),
         )
         .child(div().text_color(theme::text()).child(c.body.clone()))
+        .children(c.remote_url.as_ref().map(|url| {
+            let url = url.clone();
+            button(("github-comment", ix), "View on GitHub ↗", theme::accent())
+                .on_click(move |_ev: &ClickEvent, _w, cx| cx.open_url(&url))
+        }))
         .children(c.replies.iter().map(|r| {
             div()
                 .flex()
@@ -622,7 +617,7 @@ fn composer_card(ix: usize, composer: Option<&Composer>, app: &WeakEntity<Review
     let Some(c) = composer else { return div().into_any_element() };
     let (s, e) = c.sel.range();
     let label = if s == e { format!("line {s}") } else { format!("lines {s}–{e}") };
-    let (cancel_app, send_app) = (app.clone(), app.clone());
+    let (cancel_app, send_app, destination_app) = (app.clone(), app.clone(), app.clone());
 
     let kinds = [Kind::Confusion, Kind::Question, Kind::Concern, Kind::Note].into_iter().enumerate().map(|(i, k)| {
         let on = k == c.kind;
@@ -672,6 +667,10 @@ fn composer_card(ix: usize, composer: Option<&Composer>, app: &WeakEntity<Review
                         .gap(px(6.))
                         .child(div().text_color(theme::dim()).text_size(px(11.5)).child(format!("New comment on {label}")))
                         .child(div().flex_1())
+                        .when(c.github_available, |d| d.child(button(("destination", ix), if c.github { "GitHub ▾" } else { "Local ▾" }, theme::accent())
+                            .on_click(move |_ev: &ClickEvent, _w, cx| {
+                                destination_app.update(cx, |this, cx| this.toggle_comment_destination(cx)).ok();
+                            })))
                         .children(kinds),
                 )
                 .child(div().min_h(px(64.)).p(px(8.)).rounded(px(5.)).bg(theme::bg()).child(body))
@@ -685,7 +684,7 @@ fn composer_card(ix: usize, composer: Option<&Composer>, app: &WeakEntity<Review
                         .child(button(("cancel", ix), "Cancel", theme::dim()).on_click(move |_ev: &ClickEvent, _w, cx| {
                             cancel_app.update(cx, |this, cx| this.cancel_composer(cx)).ok();
                         }))
-                        .child(button(("send", ix), "Comment", theme::accent()).on_click(move |_ev: &ClickEvent, _w, cx| {
+                        .child(button(("send", ix), if c.sending { "Posting…" } else if c.github { "Post to GitHub" } else { "Comment locally" }, theme::accent()).on_click(move |_ev: &ClickEvent, _w, cx| {
                             send_app.update(cx, |this, cx| this.submit_composer(cx)).ok();
                         })),
                 ),
@@ -722,10 +721,32 @@ impl Render for ReviewApp {
             .child(self.status_bar())
             .children(self.palette_overlay(cx))
             .children(self.settings_overlay(cx))
+            .children(self.pr_overlay(cx))
     }
 }
 
 impl ReviewApp {
+    fn pr_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let input = self.pr_input.as_ref()?;
+        Some(div().absolute().inset_0().flex().items_center().justify_center().bg(theme::bg().opacity(0.9))
+            .child(div().w(px(560.)).p(px(24.)).rounded(px(10.)).bg(theme::panel()).border_1().border_color(theme::border())
+                .flex().flex_col().gap(px(16.))
+                .child(div().text_size(px(20.)).child("Open GitHub pull request"))
+                .child(div().text_color(theme::dim()).child("Paste a PR URL, or enter a number for this repository. Uses gh auth login."))
+                .child(div().p(px(12.)).bg(theme::bg()).font_family(MONO)
+                    .child(if input.text.is_empty() { "https://github.com/owner/repo/pull/123 ▏".into() } else { format!("{}▏", input.text) }))
+                .children(self.error.as_ref().map(|e| div().text_color(theme::rem_fg()).child(e.clone())))
+                .child(div().flex().gap(px(12.))
+                    .child(button("pr-diff", if input.loading { "Loading…" } else { "Open diff ↵" }, theme::accent())
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.start_pr(false, cx))))
+                    .child(button("pr-tour", "Open tour ⇧↵", theme::accent())
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.start_pr(true, cx))))
+                    .child(button("pr-cancel", "Cancel", theme::dim())
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
+                            if !this.pr_input.as_ref().is_some_and(|i| i.loading) { this.pr_input = None; cx.notify(); }
+                        }))))))
+    }
+
     fn tour_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.tour_open { return None; }
         let mut panel = div().w(px(410.)).flex_none().h_full().flex().flex_col()
@@ -735,10 +756,14 @@ impl ReviewApp {
             panel = panel.child(div().p(px(16.)).text_color(theme::rem_fg()).child(error.clone()));
         }
         let Some(tour) = &self.tour else {
+            let import = match &self.review.source {
+                Some(revu_core::SourceControl::GitHub(pr)) => format!("revu --pr {} tour import <file.json>", pr.url()),
+                None => "revu tour import <file.json>".into(),
+            };
             return Some(panel.child(div().p(px(16.)).flex().flex_col().gap(px(12.))
                 .child("Ask your agent to create a tour of this branch.")
                 .child(div().font_family(MONO).child("revu tour prompt"))
-                .child("The agent imports its tour with revu tour import <file.json>. It appears here automatically. Customize the prompt in Settings.")));
+                .child(format!("In this repository, the agent imports its tour with {import}. It appears here automatically. Customize the prompt in Settings."))));
         };
         let page = self.tour_page;
         let stop = page.checked_sub(1).and_then(|i| tour.stops.get(i));
@@ -796,6 +821,8 @@ impl ReviewApp {
             .when(open > 0, |d| d.child(pill(format!("{open} open comments"), theme::kind_color(Kind::Confusion))))
             .children(self.ignored_pill(cx))
             .child(div().flex_1())
+            .child(button("open-pr", "Open PR", theme::accent())
+                .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.open_pr_input(cx))))
             .child(self.search_button(cx))
             .child(self.settings_button(cx))
             .child(button("toggle-tour", if self.tour_open { "Close tour" } else { "Tour" }, theme::accent())

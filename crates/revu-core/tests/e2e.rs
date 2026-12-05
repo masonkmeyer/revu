@@ -256,3 +256,38 @@ fn tour_round_trip_validation_and_staleness() {
         let mut range = later.clone(); range.head_ref = "feat/other".into(); Tour::path(&f.repo, &range).unwrap()
     });
 }
+
+#[test]
+fn github_comments_validate_the_original_diff_and_rename_paths() {
+    let f = fixture();
+    git(f.repo.root(), &["branch", "rename-base"]);
+    git(f.repo.root(), &["mv", "lib.rs", "renamed.rs"]);
+    write(f.repo.root(), "renamed.rs", "a\nhuman_line\nBB\nc\nagent_line\n");
+    git(f.repo.root(), &["add", "."]);
+    git(f.repo.root(), &["commit", "-qm", "rename"]);
+    let mut review = Review::load(f.repo.clone(), Some("rename-base"), None, 3).unwrap();
+    assert!(review.github_comment("renamed.rs", Side::New, 2, 2, "hi").is_err());
+    review.source = Some(SourceControl::GitHub(PullRequest {
+        owner: "o".into(), repo: "r".into(), number: 1, title: "Review".into(),
+        head_sha: review.range.head_sha.clone(), base_sha: review.range.base_sha.clone(),
+    }));
+    let payload = review.github_comment("lib.rs", Side::Old, 2, 2, "why?").unwrap();
+    assert_eq!(payload["path"], "renamed.rs");
+    assert_eq!(payload["side"], "LEFT");
+    assert!(review.github_comment("renamed.rs", Side::New, 0, 2, "hi").is_err());
+    assert!(review.github_comment("renamed.rs", Side::New, 2, 500, "hi").is_err());
+    assert!(review.github_comment("missing.rs", Side::New, 1, 1, "hi").is_err());
+    assert!(Review::load_source(f.repo, Some("main"), None, Some("1"), 3).is_err());
+}
+
+#[test]
+fn pr_comment_stores_keep_repository_identities_distinct() {
+    let f = fixture();
+    let mut range = f.repo.resolve_range(Some("main"), None).unwrap();
+    range.head_ref = "refs/revu/github/o/repo_name/1/head".into();
+    let mut store = Store::open(&f.repo, &range).unwrap();
+    store.add(&f.repo, &range, "lib.rs", Side::New, 1, 1, Kind::Note, "first PR".into(), Author::Human { name: "me".into() }).unwrap();
+    store.save().unwrap();
+    range.head_ref = "refs/revu/github/o_repo/name/1/head".into();
+    assert!(Store::open(&f.repo, &range).unwrap().comments.is_empty());
+}

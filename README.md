@@ -54,6 +54,43 @@ revu comment resolve c3 [--reopen]
 `--base` / `--head` pick the branches (default: origin's default branch → `HEAD`). The diff is taken
 against the **merge base**, like a GitHub PR, so commits landing on `main` later never appear as reverts.
 
+## GitHub pull requests
+
+Install [GitHub CLI](https://cli.github.com/), then run `gh auth login`.
+For private repositories, run `gh auth setup-git` so Git can fetch using that login.
+Credentials stay with GitHub CLI; revu does not store tokens.
+
+Click **Open PR** in the viewer, paste a `https://github.com/OWNER/REPO/pull/NUMBER`
+URL (or a PR number for the current repository), then choose **Open diff** or **Open tour**.
+You can also launch directly:
+
+```sh
+cargo run -p revu-app -- /path/to/repo --pr https://github.com/owner/repo/pull/123
+cargo run -p revu-app -- /path/to/repo --pr 123 --tour
+revu --pr 123 diff
+revu --pr 123 files --json
+revu --pr 123 tour import tour.json
+revu --pr 123 tour show
+revu --pr 123 comment add src/lib.rs:10-14 --github -m "Why clone here?"
+```
+
+PR commits are fetched into dedicated `refs/revu/github/…` refs. Your checked-out
+branch, index, and working files stay in place, including for fork PRs. `--pr`
+replaces `--base`/`--head`. Comments and tours are stored separately for each PR.
+Tours use the existing agent-authored JSON workflow; opening a tour displays the
+saved tour or instructions to create one.
+
+In a PR review, the composer defaults to **Post to GitHub**. Click **GitHub / Local**
+to change the destination. GitHub posts create published inline review comments,
+including old-side and multiline comments, and keep a local copy with a **View on
+GitHub** link. The draft stays open on a rejected post. Posts require endpoints in
+the PR diff; use local comments for extra revealed context. If the PR commits have
+changed, reopen it before posting. Resolving, replying to, or deleting a local copy
+only changes local state. Existing GitHub discussions are not imported.
+
+CLI comments stay local unless `--github` is passed with `--pr`. GitHub.com is the
+first supported provider; enterprise hosts are not supported yet.
+
 ## How "where did this come from" works
 
 `git blame --line-porcelain HEAD ^<merge-base> -- file`: lines whose blame lands on a *boundary*

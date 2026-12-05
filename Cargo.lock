@@ -4589,6 +4589,7 @@ dependencies = [
  "revu-core",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

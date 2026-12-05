@@ -10,6 +10,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 pub struct Review {
+    pub source: Option<crate::SourceControl>,
     pub repo: Repo,
     pub range: Range,
     pub files: Vec<FileDiff>,
@@ -53,7 +54,36 @@ impl Review {
         let range = repo.resolve_range(base, head)?;
         let files = diff::load(&repo, &range, context)?;
         let provenance = Provenance::load(&repo, &range)?;
-        Ok(Self { repo, range, files, provenance })
+        Ok(Self { repo, range, files, provenance, source: None })
+    }
+
+    pub fn load_source(repo: Repo, base: Option<&str>, head: Option<&str>, pr: Option<&str>, context: u32) -> Result<Self> {
+        let Some(input) = pr else { return Self::load(repo, base, head, context) };
+        anyhow::ensure!(base.is_none() && head.is_none(), "--pr cannot be combined with --base or --head");
+        let pr = crate::PullRequest::load(&repo, input)?;
+        let (base, head) = pr.fetch(&repo)?;
+        let mut review = Self::load(repo, Some(&base), Some(&head), context)?;
+        anyhow::ensure!(review.range.head_sha == pr.head_sha && review.range.base_sha == pr.base_sha,
+            "PR refs changed while loading; reopen the PR");
+        review.source = Some(crate::SourceControl::GitHub(pr));
+        Ok(review)
+    }
+
+    /// Prepare an inline PR comment, validating against the original PR diff (never a single-commit view).
+    pub fn github_comment(&self, path: &str, side: Side, start: u32, end: u32, body: &str) -> Result<serde_json::Value> {
+        let Some(crate::SourceControl::GitHub(pr)) = &self.source else { anyhow::bail!("open a PR with --pr before posting to GitHub") };
+        let file = self.files.iter().find(|f| match side {
+            Side::Old => f.old_path.as_deref() == Some(path),
+            Side::New => f.new_path.as_deref() == Some(path),
+        }).context("file is not in the PR diff")?;
+        // GitHub uses the new path for renamed files, including LEFT-side comments.
+        let path = file.path();
+        let contains = |n| file.hunks.iter().flat_map(|h| &h.lines).any(|l| match side {
+            Side::Old => l.old_lineno == Some(n), Side::New => l.new_lineno == Some(n),
+        });
+        anyhow::ensure!(start > 0 && end >= start && contains(start) && contains(end),
+            "GitHub comments must start and end on lines in the PR diff; use a local comment for revealed context");
+        pr.comment_payload(path, side, start, end, body)
     }
 
     pub fn file(&self, path: &str) -> Option<&FileDiff> {

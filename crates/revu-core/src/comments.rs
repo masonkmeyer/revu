@@ -78,6 +78,8 @@ pub struct Reply {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     pub id: String,
     pub kind: Kind,
     pub status: Status,
@@ -138,7 +140,11 @@ impl Store {
         } else {
             range.head_ref.clone()
         };
-        let path = repo.state_dir()?.join("comments").join(format!("{}.json", slug(&key)));
+        // PR identities contain slashes and underscores; preserve them without slug collisions.
+        let key = if key.starts_with("refs/revu/github/") {
+            format!("github-{}", key.bytes().map(|b| format!("{b:02x}")).collect::<String>())
+        } else { slug(&key) };
+        let path = repo.state_dir()?.join("comments").join(format!("{key}.json"));
         let mut store = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str::<Store>(&text)
                 .with_context(|| format!("corrupt comment store at {}", path.display()))?,
@@ -206,6 +212,7 @@ impl Store {
         }
         let snippet = lines[(start_line - 1) as usize..end_line as usize].to_vec();
         let comment = Comment {
+            remote_url: None,
             id: self.next_id(),
             kind,
             status: Status::Open,

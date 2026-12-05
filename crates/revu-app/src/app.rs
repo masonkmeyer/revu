@@ -64,6 +64,7 @@ pub struct Launch {
     pub layout: Option<Layout>,
     /// `--theme`: wins over the saved theme for this run (and isn't saved).
     pub theme: Option<theme::Preset>,
+    pub tour: bool,
 }
 
 /// The open settings screen.
@@ -94,6 +95,9 @@ pub struct Composer {
     pub sel: Sel,
     pub text: String,
     pub kind: Kind,
+    pub github: bool,
+    pub github_available: bool,
+    pub sending: bool,
 }
 
 #[derive(Clone)]
@@ -161,7 +165,14 @@ pub struct PaletteState {
     pub scroll: ScrollHandle,
 }
 
+pub struct PrInput {
+    pub text: String,
+    pub loading: bool,
+}
+
 pub struct ReviewApp {
+    pub pr_input: Option<PrInput>,
+    pub posting_comment: bool,
     pub review: Review,
     pub store: Store,
     pub mode: ViewMode,
@@ -214,7 +225,7 @@ pub struct ReviewApp {
 
 impl ReviewApp {
     pub fn new(review: Review, store: Store, launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let Launch { settings, settings_path, settings_warning, layout, theme: theme_flag } = launch;
+        let Launch { settings, settings_path, settings_warning, layout, theme: theme_flag, tour: tour_open } = launch;
         // A flag pins the theme for this run, else the saved choice does, else follow macOS.
         // (An id we don't know, from a newer version's file, counts as "system".)
         // Must be set before any color is computed.
@@ -233,12 +244,16 @@ impl ReviewApp {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let view_files = review.files.clone();
-        let head_label = if review.range.head_ref == "HEAD" {
+        let head_label = if let Some(revu_core::SourceControl::GitHub(pr)) = &review.source {
+            format!("{}/{} #{} · {}", pr.owner, pr.repo, pr.number, pr.title)
+        } else if review.range.head_ref == "HEAD" {
             review.repo.current_branch().unwrap_or_else(|| review.range.head_sha[..7].to_string())
         } else {
             review.range.head_ref.clone()
         };
         let mut app = Self {
+            pr_input: None,
+            posting_comment: false,
             review,
             store,
             mode: ViewMode::Branch,
@@ -251,7 +266,7 @@ impl ReviewApp {
             settings_ui: None,
             tour: None,
             tour_error: None,
-            tour_open: false,
+            tour_open,
             tour_page: 0,
             tour_stale: false,
             tour_content: Vec::new(),
@@ -546,7 +561,7 @@ impl ReviewApp {
             if branch {
                 // Comments whose code has since changed have no line to hang on.
                 for (ci, c) in self.comments.iter().enumerate() {
-                    if c.comment.anchor.path == f.path() && matches!(c.location, Location::Outdated) {
+                    if (c.comment.anchor.path == f.path() || f.old_path.as_deref() == Some(c.comment.anchor.path.as_str())) && matches!(c.location, Location::Outdated) {
                         rows.push(Row::Thread(ci));
                     }
                 }
@@ -618,9 +633,12 @@ impl ReviewApp {
     /// Threads, then the selection bar / composer, that belong under line `no` of `side`.
     fn push_anchored(&self, rows: &mut Vec<Row>, path: &str, side: Side, no: Option<u32>) {
         let Some(no) = no else { return };
+        let anchor_path = if side == Side::Old {
+            self.review.files.iter().find(|f| f.path() == path).and_then(|f| f.old_path.as_deref()).unwrap_or(path)
+        } else { path };
         for (ci, c) in self.comments.iter().enumerate() {
             let a = &c.comment.anchor;
-            if a.path == path && a.side == side && c.location.lines().is_some_and(|(_, end)| end == no) {
+            if a.path == anchor_path && a.side == side && c.location.lines().is_some_and(|(_, end)| end == no) {
                 rows.push(Row::Thread(ci));
             }
         }
@@ -818,8 +836,9 @@ impl ReviewApp {
     }
 
     pub fn start_composer(&mut self, cx: &mut Context<Self>) {
+        if self.posting_comment { return; }
         if let Some(sel) = self.sel.clone() {
-            self.composer = Some(Composer { sel, text: String::new(), kind: Kind::Confusion });
+            self.composer = Some(Composer { sel, text: String::new(), kind: Kind::Confusion, github: self.review.source.is_some(), github_available: self.review.source.is_some(), sending: false });
             self.error = None;
             self.rebuild(true);
             cx.notify();
@@ -827,6 +846,7 @@ impl ReviewApp {
     }
 
     pub fn cancel_composer(&mut self, cx: &mut Context<Self>) {
+        if self.composer.as_ref().is_some_and(|c| c.sending) { return; }
         // Short-circuits: the first Esc closes the composer (keeping the line
         // selection); the next one clears the selection.
         if self.composer.take().is_some() || self.sel.take().is_some() {
@@ -842,16 +862,134 @@ impl ReviewApp {
         }
     }
 
+    pub fn open_pr_input(&mut self, cx: &mut Context<Self>) {
+        if self.composer.is_some() || self.posting_comment {
+            self.error = Some("Finish or cancel your comment before opening a PR".into());
+        } else {
+            self.pr_input = Some(PrInput { text: String::new(), loading: false });
+            self.palette = None;
+            self.settings_ui = None;
+            self.error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn start_pr(&mut self, tour: bool, cx: &mut Context<Self>) {
+        if self.posting_comment { return; }
+        let Some(input) = &mut self.pr_input else { return };
+        if input.loading || input.text.trim().is_empty() { return; }
+        input.loading = true;
+        let text = input.text.trim().to_string();
+        let repo = self.review.repo.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let review = Review::load_source(repo, None, None, Some(&text), 3)?;
+                let store = review.store()?;
+                anyhow::Ok((review, store))
+            }).await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok((review, store)) => {
+                        if let Some(revu_core::SourceControl::GitHub(pr)) = &review.source {
+                            this.head_label = format!("{}/{} #{} · {}", pr.owner, pr.repo, pr.number, pr.title);
+                        }
+                        this.colors = review.provenance.commits.iter().enumerate()
+                            .map(|(i, c)| (c.sha.clone(), theme::commit_color(i))).collect();
+                        this.view_files = review.files.clone();
+                        this.review = review;
+                        this.store = store;
+                        this.mode = ViewMode::Branch;
+                        this.tour_open = tour;
+                        this.tour_page = 0;
+                        this.tour = None;
+                        this.tour_content.clear();
+                        this.collapsed.clear();
+                        this.flash = None;
+                        this.error = None;
+                        this.pr_input = None;
+                        this.refresh_commit_lines();
+                        this.reload_comments();
+                        this.reload_tour();
+                        this.apply_filter();
+                    }
+                    Err(e) => {
+                        if let Some(input) = &mut this.pr_input { input.loading = false; }
+                        this.error = Some(format!("{e:#}"));
+                    }
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    pub fn toggle_comment_destination(&mut self, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.composer {
+            if c.github_available && !c.sending { c.github = !c.github; }
+        }
+        self.rebuild(true);
+        cx.notify();
+    }
+
     pub fn submit_composer(&mut self, cx: &mut Context<Self>) {
+        if self.posting_comment { return; }
         let Some(c) = self.composer.clone() else { return };
-        if c.text.trim().is_empty() {
+        if c.sending || c.text.trim().is_empty() {
             return;
         }
         let (s, e) = c.sel.range();
+        let path = if c.sel.side == Side::Old {
+            self.review.files.iter().find(|f| f.path() == c.sel.path)
+                .and_then(|f| f.old_path.as_deref()).unwrap_or(&c.sel.path).to_string()
+        } else { c.sel.path.clone() };
+        if c.github {
+            let payload = match self.review.github_comment(&path, c.sel.side, s, e, c.text.trim()) {
+                Ok(payload) => payload,
+                Err(e) => { self.error = Some(format!("{e:#}")); cx.notify(); return; }
+            };
+            let Some(revu_core::SourceControl::GitHub(pr)) = self.review.source.clone() else { return };
+            let repo = self.review.repo.clone();
+            self.posting_comment = true;
+            self.composer.as_mut().unwrap().sending = true;
+            self.rebuild(true);
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let result = cx.background_executor().spawn(async move { pr.post_comment(&repo, &payload) }).await;
+                this.update(cx, |this, cx| {
+                    this.posting_comment = false;
+                    match result {
+                        Ok(url) => {
+                            // The remote write succeeded: never leave a retryable composer that could duplicate it.
+                            this.composer = None;
+                            this.sel = None;
+                            let author = human(&this.review.repo);
+                            let saved = this.store.add(&this.review.repo, &this.review.range, &path, c.sel.side,
+                                s, e, c.kind, c.text.trim().to_string(), author).map(|comment| comment.id.clone());
+                            match saved {
+                                Ok(_) => {
+                                    this.store.comments.last_mut().unwrap().remote_url = Some(url.clone());
+                                    this.error = this.store.save().err().map(|e| format!("Posted to {url}, but couldn't save locally: {e:#}"));
+                                }
+                                Err(e) => this.error = Some(format!("Posted to {url}, but couldn't save locally: {e:#}")),
+                            }
+                            this.reload_comments();
+                        }
+                        Err(e) => {
+                            this.sel = Some(c.sel.clone());
+                            this.composer = Some(c);
+                            this.error = Some(format!("{e:#}"));
+                        }
+                    }
+                    this.rebuild(true);
+                    cx.notify();
+                }).ok();
+            }).detach();
+            return;
+        }
         let author = human(&self.review.repo);
         let res = self
             .store
-            .add(&self.review.repo, &self.review.range, &c.sel.path, c.sel.side, s, e, c.kind, c.text.trim().to_string(), author)
+            .add(&self.review.repo, &self.review.range, &path, c.sel.side, s, e, c.kind, c.text.trim().to_string(), author)
             .map(|_| ())
             .and_then(|()| self.store.save());
         match res {
@@ -880,6 +1018,20 @@ impl ReviewApp {
     pub fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        if let Some(input) = &mut self.pr_input {
+            if input.loading { return; }
+            match k.key.as_str() {
+                "escape" => self.pr_input = None,
+                "enter" => { self.start_pr(m.shift, cx); return; }
+                "backspace" => { if m.platform { input.text.clear(); } else { input.text.pop(); } }
+                "v" if m.platform => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) { input.text.push_str(&text); }
+                }
+                _ => if let Some(text) = &k.key_char { if !m.platform && !m.control { input.text.push_str(text); } },
+            }
+            cx.notify();
+            return;
+        }
         if m.platform && k.key == "k" {
             return self.toggle_palette(cx);
         }
@@ -893,6 +1045,7 @@ impl ReviewApp {
             return self.palette_key(ev, cx);
         }
         if let Some(c) = &mut self.composer {
+            if c.sending { return; }
             match k.key.as_str() {
                 "escape" => return self.cancel_composer(cx),
                 "enter" if m.platform || m.control => return self.submit_composer(cx),
@@ -1320,6 +1473,43 @@ mod tests {
     fn one_window_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[gpui::test]
+    fn pr_input_and_comment_destination(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Preset::Dark);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        window.update(cx, |app, _, cx| app.open_pr_input(cx)).unwrap();
+        cx.simulate_input("https://github.com/o/r/pull/1");
+        window.update(cx, |app, _, _| assert_eq!(app.pr_input.as_ref().unwrap().text, "https://github.com/o/r/pull/1")).unwrap();
+        cx.simulate_keystrokes("escape");
+        window.update(cx, |app, _, cx| {
+            assert!(app.pr_input.is_none());
+            app.review.source = Some(revu_core::SourceControl::GitHub(revu_core::PullRequest {
+                owner: "o".into(), repo: "r".into(), number: 1, title: "PR".into(),
+                base_sha: app.review.range.base_sha.clone(), head_sha: app.review.range.head_sha.clone(),
+            }));
+            app.sel = Some(Sel { path: "src/users.rs".into(), side: Side::New, anchor: 1, head: 1 });
+            app.start_composer(cx);
+            assert!(app.composer.as_ref().unwrap().github);
+            app.toggle_comment_destination(cx);
+            assert!(!app.composer.as_ref().unwrap().github);
+        }).unwrap();
+        cx.simulate_input("Keep this local");
+        cx.simulate_keystrokes("cmd-enter");
+        window.update(cx, |app, _, cx| {
+            assert!(app.composer.is_none());
+            assert!(app.store.comments.last().unwrap().remote_url.is_none());
+            app.sel = Some(Sel { path: "missing.rs".into(), side: Side::New, anchor: 1, head: 1 });
+            app.start_composer(cx);
+            app.composer.as_mut().unwrap().text = "Keep this draft".into();
+            app.submit_composer(cx);
+            assert_eq!(app.composer.as_ref().unwrap().text, "Keep this draft");
+            assert!(app.error.as_ref().unwrap().contains("not in the PR diff"));
+            assert!(!app.posting_comment);
+        }).unwrap();
     }
 
     #[gpui::test]
@@ -1791,6 +1981,7 @@ mod tests {
             settings_warning: warning,
             layout: Some(Layout::Unified),
             theme: Some(theme::Preset::Light),
+            tour: false,
         };
         let window = cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx));
         let cx = &mut VisualTestContext::from_window(window.into(), cx);

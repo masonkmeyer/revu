@@ -23,6 +23,9 @@ struct Cli {
     /// Branch or commit under review (default: HEAD).
     #[arg(long, global = true)]
     head: Option<String>,
+    /// Review a GitHub PR URL or number (requires gh auth login).
+    #[arg(long, global = true, conflicts_with_all = ["base", "head"])]
+    pr: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -123,6 +126,9 @@ enum CommentCmd {
         /// Author as an agent with this name instead of as you.
         #[arg(long)]
         agent: Option<String>,
+        /// Publish this inline comment to GitHub (requires --pr).
+        #[arg(long)]
+        github: bool,
     },
     /// List comments (default: open ones).
     List(ListArgs),
@@ -194,14 +200,15 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let repo = Repo::discover(&cli.dir)?;
-    let (base, head) = (cli.base.as_deref(), cli.head.as_deref());
+    let (base, head, pr) = (cli.base.as_deref(), cli.head.as_deref(), cli.pr.as_deref());
 
     match cli.cmd {
         Cmd::Tour { cmd } => {
             match cmd {
                 TourCmd::Prompt => unreachable!(),
                 TourCmd::Show => {
-                    let range = repo.resolve_range(base, head)?;
+                    let review = Review::load_source(repo.clone(), base, head, pr, 0)?;
+                    let range = review.range;
                     let tour = Tour::load(&repo, &range)?.context("no tour yet; run `revu tour prompt` to get started")?;
                     if tour.is_stale(&range) { eprintln!("revu: tour is stale; the reviewed commits changed"); }
                     print_json(&tour)?;
@@ -213,14 +220,14 @@ fn run() -> Result<()> {
                         std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?
                     };
                     let mut tour: Tour = serde_json::from_str(&text).context("invalid tour JSON")?;
-                    let review = Review::load(repo, base, head, 3)?;
+                    let review = Review::load_source(repo, base, head, pr, 3)?;
                     tour.save(&review)?;
                     println!("Saved tour: {} ({} stops)", tour.title, tour.stops.len());
                 }
             }
         }
         Cmd::Files { json } => {
-            let r = Review::load(repo, base, head, 0)?;
+            let r = Review::load_source(repo, base, head, pr, 0)?;
             if json {
                 return print_json(&r.files);
             }
@@ -240,7 +247,7 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Log { json } => {
-            let r = Review::load(repo, base, head, 0)?;
+            let r = Review::load_source(repo, base, head, pr, 0)?;
             let rows = r.lines_by_commit()?;
             if json {
                 let v: Vec<_> = rows
@@ -255,7 +262,7 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Diff { path, commit, context, json } => {
-            let r = Review::load(repo, base, head, 0)?;
+            let r = Review::load_source(repo, base, head, pr, 0)?;
             let (title, files, gutter) = match &commit {
                 Some(prefix) => {
                     let (c, files) = r.commit_diff(prefix, context)?;
@@ -278,7 +285,7 @@ fn run() -> Result<()> {
         }
         Cmd::History { location, json } => {
             let (path, s, e) = parse_location(&location)?;
-            let r = Review::load(repo, base, head, 0)?;
+            let r = Review::load_source(repo, base, head, pr, 0)?;
             let commits = r.history(&path, s, e)?;
             if json {
                 return print_json(&commits);
@@ -292,7 +299,7 @@ fn run() -> Result<()> {
         }
         Cmd::Why { location, json } => {
             let (path, start, _) = parse_location(&location)?;
-            let r = Review::load(repo, base, head, 0)?;
+            let r = Review::load_source(repo, base, head, pr, 0)?;
             let e = r.explain(&path, start)?;
             if json {
                 return print_json(&e);
@@ -308,13 +315,14 @@ fn run() -> Result<()> {
                 _ => println!("  unchanged: existed before this branch"),
             }
         }
-        Cmd::Comment(c) => comment(repo, base, head, c.cmd.unwrap_or(CommentCmd::List(c.list)))?,
+        Cmd::Comment(c) => comment(repo, base, head, pr, c.cmd.unwrap_or(CommentCmd::List(c.list)))?,
     }
     Ok(())
 }
 
-fn comment(repo: Repo, base: Option<&str>, head: Option<&str>, cmd: CommentCmd) -> Result<()> {
-    let range = repo.resolve_range(base, head)?;
+fn comment(repo: Repo, base: Option<&str>, head: Option<&str>, pr: Option<&str>, cmd: CommentCmd) -> Result<()> {
+    let review = Review::load_source(repo.clone(), base, head, pr, 3)?;
+    let range = review.range.clone();
     let mut store = Store::open(&repo, &range)?;
     let author_of = |agent: Option<String>| match agent {
         Some(name) => Author::Agent { name },
@@ -322,16 +330,22 @@ fn comment(repo: Repo, base: Option<&str>, head: Option<&str>, cmd: CommentCmd) 
     };
 
     match cmd {
-        CommentCmd::Add { location, message, kind, old, agent } => {
+        CommentCmd::Add { location, message, kind, old, agent, github } => {
             let (path, s, e) = parse_location(&location)?;
             let side = if old { Side::Old } else { Side::New };
             let author = author_of(agent);
+            let payload = if github { Some(review.github_comment(&path, side, s, e, &message)?) } else { None };
             let id = store.add(&repo, &range, &path, side, s, e, kind.into(), message, author)?.id.clone();
+            if let (Some(payload), Some(SourceControl::GitHub(pr))) = (payload, &review.source) {
+                let url = pr.post_comment(&repo, &payload)?;
+                store.comments.last_mut().unwrap().remote_url = Some(url.clone());
+                println!("{url}");
+            }
             store.save()?;
             println!("{id}");
         }
         CommentCmd::List(ListArgs { status, context, json }) => {
-            let r = Review::load(repo.clone(), base, head, 0)?;
+            let r = &review;
             let filter = match status {
                 StatusArg::Open => Some(Status::Open),
                 StatusArg::Resolved => Some(Status::Resolved),
@@ -349,7 +363,7 @@ fn comment(repo: Repo, base: Option<&str>, head: Option<&str>, cmd: CommentCmd) 
             }
         }
         CommentCmd::Show { id, context, json } => {
-            let r = Review::load(repo.clone(), base, head, 0)?;
+            let r = &review;
             let c = r.export_comment(&store, &id, context)?;
             if json { return print_json(&c); }
             print_comment(&c);
