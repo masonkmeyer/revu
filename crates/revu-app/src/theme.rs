@@ -255,6 +255,13 @@ pub fn select_bg() -> Hsla {
     }
 }
 
+pub fn search_bg() -> Hsla {
+    match mode() {
+        Mode::Dark => c(0x8a6918),
+        Mode::Light => c(0xffd966),
+    }
+}
+
 /// A faint wash over a surface when hovered: light-on-dark or dark-on-light.
 pub fn hover_wash() -> Hsla {
     match mode() {

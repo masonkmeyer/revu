@@ -19,6 +19,7 @@ use revu_core::{
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -160,6 +161,42 @@ pub struct Shared {
     pub colors: HashMap<String, Hsla>,
     pub commits: HashMap<String, CommitInfo>,
     pub mode: ViewMode,
+    pub search: HashMap<(usize, usize, usize), Vec<Range<usize>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffHit {
+    pub file: usize,
+    pub hunk: usize,
+    pub line: usize,
+    pub range: Range<usize>,
+}
+
+pub struct DiffSearch {
+    pub query: String,
+    pub regex: bool,
+    pub hits: Vec<DiffHit>,
+    pub error: Option<String>,
+    pub selected: usize,
+    pub visited: bool,
+    pub scroll: ScrollHandle,
+}
+
+fn find_diff_hits(files: &[FileDiff], query: &str, regex_mode: bool) -> Result<Vec<DiffHit>, String> {
+    if query.is_empty() { return Ok(Vec::new()); }
+    let pattern = if regex_mode { query.to_string() } else { regex::escape(query) };
+    let re = regex::RegexBuilder::new(&pattern).case_insensitive(!regex_mode).build().map_err(|e| e.to_string())?;
+    let mut hits = Vec::new();
+    for (file, f) in files.iter().enumerate() {
+        for (hunk, h) in f.hunks.iter().enumerate() {
+            for (line, l) in h.lines.iter().enumerate() {
+                for m in re.find_iter(&l.text).filter(|m| !m.is_empty()) {
+                    hits.push(DiffHit { file, hunk, line, range: m.range() });
+                }
+            }
+        }
+    }
+    Ok(hits)
 }
 
 /// Identity of a diff position, stable across layout changes (row indices aren't).
@@ -232,6 +269,7 @@ pub struct ReviewApp {
     /// What macOS currently asks for, so "match system" works without a window handle.
     system_mode: theme::Mode,
     pub palette: Option<PaletteState>,
+    pub diff_search: Option<DiffSearch>,
     flash: Option<String>,
     /// What to call the head in the header: the branch name, not the literal `HEAD`.
     pub head_label: String,
@@ -239,6 +277,7 @@ pub struct ReviewApp {
     /// the app can tell a text area from a button by what has focus.
     pub pr_field: FocusHandle,
     pub palette_field: FocusHandle,
+    pub diff_search_field: FocusHandle,
     pub prompt_field: FocusHandle,
     pub draft_field: FocusHandle,
     /// Focus to take at the next frame. Opening a dialog asks for this; the window isn't at hand there.
@@ -287,6 +326,7 @@ impl ReviewApp {
         window.focus(&focus);
         let pr_field = cx.focus_handle().tab_stop(true);
         let palette_field = cx.focus_handle();
+        let diff_search_field = cx.focus_handle().tab_stop(true);
         let prompt_field = cx.focus_handle().tab_stop(true);
         let draft_field = cx.focus_handle().tab_stop(true);
         // Closing a dialog (or anything else that removes the focused control) leaves nothing
@@ -348,6 +388,7 @@ impl ReviewApp {
                 colors: HashMap::new(),
                 commits: HashMap::new(),
                 mode: ViewMode::Branch,
+                search: HashMap::new(),
             }),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             focus,
@@ -355,6 +396,7 @@ impl ReviewApp {
             follow_system,
             system_mode,
             palette: None,
+            diff_search: None,
             flash: None,
             collapsed: HashSet::new(),
             head_label,
@@ -362,6 +404,7 @@ impl ReviewApp {
             pending_review: None,
             pr_field,
             palette_field,
+            diff_search_field,
             prompt_field,
             draft_field,
             pending_focus: None,
@@ -789,6 +832,17 @@ impl ReviewApp {
     }
 
     fn rebuild_inner(&mut self, keep_scroll: bool, layout_changed: bool) {
+        let mut search_marks = HashMap::new();
+        if let Some(search) = &mut self.diff_search {
+            match find_diff_hits(&self.files, &search.query, search.regex) {
+                Ok(hits) => { if search.hits != hits { search.visited = false; } search.hits = hits; search.error = None; }
+                Err(error) => { search.hits.clear(); search.error = Some(error); }
+            }
+            search.selected = search.selected.min(search.hits.len().saturating_sub(1));
+            for hit in &search.hits {
+                search_marks.entry((hit.file, hit.hunk, hit.line)).or_insert_with(Vec::new).push(hit.range.clone());
+            }
+        }
         let branch = self.mode == ViewMode::Branch;
         let mut rows = Vec::new();
         for (fi, f) in self.files.iter().enumerate() {
@@ -866,6 +920,7 @@ impl ReviewApp {
             colors: self.colors.clone(),
             commits: self.review.provenance.commits.iter().map(|c| (c.sha.clone(), c.clone())).collect(),
             mode: self.mode.clone(),
+            search: search_marks,
         });
         self.list.reset(n);
         if keep_scroll {
@@ -1325,7 +1380,7 @@ impl ReviewApp {
     /// Space, and don't take typing.
     fn on_control(&self, window: &Window, cx: &App) -> bool {
         let Some(focused) = window.focused(cx) else { return false };
-        let text_areas = [&self.focus, &self.pr_field, &self.palette_field, &self.prompt_field, &self.draft_field];
+        let text_areas = [&self.focus, &self.pr_field, &self.palette_field, &self.diff_search_field, &self.prompt_field, &self.draft_field];
         !(text_areas.contains(&&focused) || self.composer.as_ref().is_some_and(|c| c.focus == focused))
     }
 
@@ -1394,6 +1449,9 @@ impl ReviewApp {
         if m.platform && k.key == "k" {
             return self.toggle_palette(cx);
         }
+        if m.platform && k.key == "f" && self.settings_ui.is_none() && self.palette.is_none() && self.composer.is_none() {
+            return self.open_diff_search(cx);
+        }
         if m.platform && k.key == "," {
             return self.toggle_settings(cx);
         }
@@ -1402,6 +1460,10 @@ impl ReviewApp {
         }
         if self.palette.is_some() {
             return self.palette_key(ev, cx);
+        }
+        if self.diff_search.is_some() {
+            if k.key == "escape" { return self.close_diff_search(cx); }
+            if self.diff_search_field.is_focused(window) { return self.diff_search_key(ev, cx); }
         }
         if let Some(c) = &mut self.composer {
             if c.sending { return; }
@@ -1569,6 +1631,75 @@ impl ReviewApp {
     }
 
     // ── ⌘K palette ──────────────────────────────────────────────────────────
+
+    pub fn open_diff_search(&mut self, cx: &mut Context<Self>) {
+        if self.diff_search.is_none() {
+            self.diff_search = Some(DiffSearch { query: String::new(), regex: false, hits: Vec::new(), error: None, selected: 0, visited: false, scroll: ScrollHandle::new() });
+        }
+        self.pending_focus = Some(self.diff_search_field.clone());
+        cx.notify();
+    }
+
+    pub fn close_diff_search(&mut self, cx: &mut Context<Self>) {
+        self.diff_search = None;
+        self.rebuild(true);
+        self.pending_focus = Some(self.focus.clone());
+        cx.notify();
+    }
+
+    pub fn toggle_diff_regex(&mut self, cx: &mut Context<Self>) {
+        if let Some(search) = &mut self.diff_search {
+            search.regex = !search.regex;
+            search.selected = 0;
+            search.visited = false;
+            self.rebuild(true);
+            self.pending_focus = Some(self.diff_search_field.clone());
+            cx.notify();
+        }
+    }
+
+    pub fn select_diff_hit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.diff_search else { return };
+        let Some(hit) = search.hits.get(index).cloned() else { return };
+        search.selected = index;
+        search.visited = true;
+        search.scroll.scroll_to_item(index);
+        if let Some(row) = self.row_of(Spot::Line(hit.file, hit.hunk, hit.line)) {
+            self.list.scroll_to(ListOffset { item_ix: row.saturating_sub(3), offset_in_item: px(0.) });
+        }
+        cx.notify();
+    }
+
+    fn diff_search_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let m = k.modifiers;
+        if m.platform && k.key == "r" { return self.toggle_diff_regex(cx); }
+        if matches!(k.key.as_str(), "enter" | "down" | "up") {
+            let search = self.diff_search.as_ref().unwrap();
+            if search.hits.is_empty() { return; }
+            let next = if !search.visited { 0 } else {
+                let delta = if k.key == "up" || m.shift { search.hits.len() - 1 } else { 1 };
+                (search.selected + delta) % search.hits.len()
+            };
+            return self.select_diff_hit(next, cx);
+        }
+        let search = self.diff_search.as_mut().unwrap();
+        match k.key.as_str() {
+            "backspace" if m.platform => search.query.clear(),
+            "backspace" => { search.query.pop(); }
+            "v" if m.platform => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) { search.query.push_str(&t.replace('\n', " ")); }
+            }
+            _ => match &k.key_char {
+                Some(s) if !m.platform && !m.control && s.chars().all(|c| !c.is_control()) => search.query.push_str(s),
+                _ => return,
+            },
+        }
+        search.selected = 0;
+        search.visited = false;
+        self.rebuild(true);
+        cx.notify();
+    }
 
     pub fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         if self.palette.is_some() {
@@ -1808,6 +1939,18 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
+    #[test]
+    fn diff_search_finds_each_token_and_reports_bad_regex() {
+        let files = revu_core::diff::parse_unified("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-Token token\n+token TOKEN\n");
+        let hits = find_diff_hits(&files, "token", false).unwrap();
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits[0].range, 0..5);
+        assert_eq!(hits[1].range, 6..11);
+        assert_eq!(find_diff_hits(&files, "T[A-Z]+", true).unwrap().len(), 1);
+        assert!(find_diff_hits(&files, "(", true).is_err());
+        assert!(find_diff_hits(&files, "^", true).unwrap().is_empty());
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
             .arg("-C")
@@ -1859,6 +2002,38 @@ mod tests {
         store.save().unwrap();
         let launch = Launch { theme: Some(theme), ..Launch::default() };
         cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx))
+    }
+
+    #[gpui::test]
+    fn finding_in_diff_opens_results_and_jumps(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Preset::Light);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        press(cx, "cmd-f");
+        assert!(on(&window, cx, "diff-search-field"));
+        cx.simulate_input("vec");
+        window.update(cx, |app, _, _| {
+            let search = app.diff_search.as_ref().unwrap();
+            assert_eq!(search.hits.len(), 2);
+            assert_eq!(app.shared.search.len(), 2);
+        }).unwrap();
+        press(cx, "enter");
+        window.update(cx, |app, _, _| {
+            let hit = &app.diff_search.as_ref().unwrap().hits[0];
+            assert!(app.row_of(Spot::Line(hit.file, hit.hunk, hit.line)).is_some());
+            assert_eq!(app.diff_search.as_ref().unwrap().selected, 0);
+        }).unwrap();
+        press(cx, "enter");
+        window.update(cx, |app, _, _| assert_eq!(app.diff_search.as_ref().unwrap().selected, 1)).unwrap();
+        press(cx, "cmd-r");
+        window.update(cx, |app, _, _| assert!(app.diff_search.as_ref().unwrap().regex)).unwrap();
+        press(cx, "escape");
+        window.update(cx, |app, _, _| {
+            assert!(app.diff_search.is_none());
+            assert!(app.shared.search.is_empty());
+        }).unwrap();
     }
 
     fn state(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext) -> (bool, String, Vec<String>) {

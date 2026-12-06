@@ -17,6 +17,7 @@ anyhow.workspace = true
 pulldown-cmark = "0.13"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 async-channel = "2"
+regex = "1"
 
 [dev-dependencies]
 # Lets tests drive the real view with simulated keystrokes (see `app::tests`).
