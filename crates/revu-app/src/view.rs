@@ -7,7 +7,7 @@ use crate::palette::{self, Tag};
 use crate::theme::{self, FONT_PX, LINE_H, MONO};
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Render, SharedString, Stateful, Styled, StyledText, WeakEntity, Window, combine_highlights, div,
+    ParentElement, Pixels, Render, SharedString, Stateful, Styled, StyledText, WeakEntity, Window, combine_highlights, div,
     prelude::*, px,
 };
 use revu_core::{Funnel, Grow, Kind, LineKind, LineSource, Location, Origin, Side, SplitRow, Status};
@@ -99,7 +99,14 @@ fn button(
     })
 }
 
-pub fn render_row(ix: usize, shared: &Shared, sel: Option<&Sel>, composer: Option<&Composer>, app: &WeakEntity<ReviewApp>) -> AnyElement {
+pub fn render_row(
+    ix: usize,
+    shared: &Shared,
+    sel: Option<&Sel>,
+    composer: Option<&Composer>,
+    hscroll: [Pixels; 2],
+    app: &WeakEntity<ReviewApp>,
+) -> AnyElement {
     // The composer owns the keyboard while it's open; every other row is part of the page.
     // Either way, Tab landing on a control in the list scrolls the list to it.
     let scope = if matches!(shared.rows[ix], Row::Composer) { Scope::Modal } else { Scope::Page };
@@ -108,8 +115,8 @@ pub fn render_row(ix: usize, shared: &Shared, sel: Option<&Sel>, composer: Optio
         Row::File(fi) => file_header(shared, *fi, app),
         Row::Hunk(fi, hi) => hunk_header(shared, *fi, *hi, app),
         Row::Tail(fi) => tail_bar(shared, *fi, app),
-        Row::Line(fi, hi, li) => line_row(ix, shared, *fi, *hi, *li, sel, app),
-        Row::Split(fi, hi, sr) => split_row(ix, shared, (*fi, *hi), *sr, sel, app),
+        Row::Line(fi, hi, li) => line_row(ix, shared, *fi, *hi, *li, sel, hscroll, app),
+        Row::Split(fi, hi, sr) => split_row(ix, shared, (*fi, *hi), *sr, sel, hscroll, app),
         Row::Thread(ci) => thread_card(shared, *ci, app),
         Row::SelectBar => select_bar(sel, app),
         Row::Composer => composer_card(composer, app),
@@ -288,9 +295,19 @@ enum Cell {
     Right,
 }
 
-fn line_row(ix: usize, shared: &Shared, fi: usize, hi: usize, li: usize, sel: Option<&Sel>, app: &WeakEntity<ReviewApp>) -> AnyElement {
+#[allow(clippy::too_many_arguments)]
+fn line_row(
+    ix: usize,
+    shared: &Shared,
+    fi: usize,
+    hi: usize,
+    li: usize,
+    sel: Option<&Sel>,
+    hscroll: [Pixels; 2],
+    app: &WeakEntity<ReviewApp>,
+) -> AnyElement {
     let side = if shared.files[fi].hunks[hi].lines[li].kind == LineKind::Removed { Side::Old } else { Side::New };
-    cell(("line", ix), shared, (fi, hi, li), side, Cell::Unified, sel, app).into_any_element()
+    cell(("line", ix), shared, (fi, hi, li), side, Cell::Unified, sel, hscroll[0], app).into_any_element()
 }
 
 fn split_row(
@@ -299,12 +316,16 @@ fn split_row(
     (fi, hi): (usize, usize),
     sr: SplitRow,
     sel: Option<&Sel>,
+    hscroll: [Pixels; 2],
     app: &WeakEntity<ReviewApp>,
 ) -> AnyElement {
     // A missing side (e.g. a pure addition) is a quiet filler, so the eye reads it as "nothing here".
-    let filler = || div().flex_1().min_w_0().h(px(LINE_H)).bg(theme::panel()).into_any_element();
-    let l = sr.left.map_or_else(filler, |li| cell(("l", ix), shared, (fi, hi, li), Side::Old, Cell::Left, sel, app).into_any_element());
-    let r = sr.right.map_or_else(filler, |li| cell(("r", ix), shared, (fi, hi, li), Side::New, Cell::Right, sel, app).into_any_element());
+    // It still takes the wheel, or the empty half of an added file couldn't scroll its neighbour.
+    let filler = |half: usize| {
+        scrolls_sideways(div().id(("filler", ix * 2 + half)).flex_1().min_w_0().h(px(LINE_H)).bg(theme::panel()), half, app).into_any_element()
+    };
+    let l = sr.left.map_or_else(|| filler(0), |li| cell(("l", ix), shared, (fi, hi, li), Side::Old, Cell::Left, sel, hscroll[0], app).into_any_element());
+    let r = sr.right.map_or_else(|| filler(1), |li| cell(("r", ix), shared, (fi, hi, li), Side::New, Cell::Right, sel, hscroll[1], app).into_any_element());
     let gutter = div()
         .w(px(funnel::GUTTER))
         .h(px(LINE_H))
@@ -359,6 +380,23 @@ fn ribbon(f: Funnel) -> gpui::Canvas<()> {
     )
 }
 
+/// Fixed width beside the code in a unified row: bar, two number columns, sign.
+pub const UNIFIED_CHROME: f32 = 4. + 46. * 2. + 18.;
+/// The same in one half of a split row: bar, one number column, sign.
+pub const SPLIT_CHROME: f32 = 4. + 46. + 18.;
+
+/// Let the wheel pan this half of the diff sideways. (The list itself only knows up and down.)
+fn scrolls_sideways(d: Stateful<Div>, half: usize, app: &WeakEntity<ReviewApp>) -> Stateful<Div> {
+    let app = app.clone();
+    d.on_scroll_wheel(move |ev, window, cx| {
+        let dx = ev.delta.pixel_delta(px(LINE_H)).x;
+        if dx != px(0.) {
+            app.update(cx, |this, cx| this.scroll_x(half, dx, window, cx)).ok();
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cell(
     id: (&'static str, usize),
     shared: &Shared,
@@ -366,6 +404,7 @@ fn cell(
     side: Side,
     layout: Cell,
     sel: Option<&Sel>,
+    hx: Pixels,
     app: &WeakEntity<ReviewApp>,
 ) -> Stateful<Div> {
     let f = &shared.files[fi];
@@ -460,6 +499,7 @@ fn cell(
         });
     // Halves share the row equally and clip; a unified row spans it.
     let row = if layout == Cell::Unified { row.w_full() } else { row.flex_1().min_w_0().overflow_hidden() };
+    let row = scrolls_sideways(row, if layout == Cell::Right { 1 } else { 0 }, app);
 
     let bar = div().w(px(4.)).h_full().flex_none().bg(source.map_or(gpui::transparent_black(), |(c, _)| c));
     let numbers = match layout {
@@ -471,7 +511,15 @@ fn cell(
         .when(layout == Cell::Left, |d| d.child(div().w(px(4.)).flex_none())) // keep text aligned with the right half
         .child(numbers)
         .child(div().w(px(18.)).flex_none().text_color(sign_fg).child(sign))
-        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(styled))
+        .child(
+            // The text keeps its full width, pulled left by the scroll offset and clipped by this box.
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .relative()
+                .child(div().absolute().top_0().left(-hx).whitespace_nowrap().child(styled)),
+        )
 }
 
 fn num_cell(n: Option<u32>, selected: bool) -> Div {

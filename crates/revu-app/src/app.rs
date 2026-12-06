@@ -1,10 +1,10 @@
 //! Application state and behaviour. Drawing lives in `view.rs`.
 
-use crate::focus;
+use crate::{focus, funnel};
 use crate::palette::{self, Cmd, Target};
 use crate::{theme, view};
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Hsla, KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, ScrollHandle, Window, list,
+    AnyElement, App, Context, FocusHandle, Hsla, KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, Pixels, ScrollHandle, Window, list,
     prelude::*, px,
 };
 use revu_core::comments::Store;
@@ -16,6 +16,7 @@ use revu_core::{
     AgentComment, CommitInfo, FileDiff, Grow, Kind, LayoutPref, LineSource, Location, Review, Settings, Side, SplitRow, Status,
     SyntaxSpan, syntax,
 };
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -250,6 +251,13 @@ pub struct ReviewApp {
     list_claim: Option<Rc<focus::Claim>>,
     pub sidebar_scroll: ScrollHandle,
     pub strip_scroll: ScrollHandle,
+    /// How far each half of the diff is scrolled sideways: `[left, right]` in a split layout,
+    /// `[all, _]` in a unified one. Lines are clipped, not wrapped, so this is how you reach the rest.
+    pub hscroll: [Pixels; 2],
+    /// Width of the diff list as last drawn (a canvas inside it reports this each frame).
+    pub diff_width: Rc<Cell<Pixels>>,
+    /// Columns in the longest line of the diff, tabs expanded.
+    max_cols: usize,
     /// Keeps the working-tree watcher alive; dropping it stops the events.
     watcher: Option<WorkTreeWatcher>,
     /// A refreshed review that arrived while a comment was being written. Swapping the diff
@@ -362,6 +370,9 @@ impl ReviewApp {
             list_claim: None,
             sidebar_scroll: ScrollHandle::new(),
             strip_scroll: ScrollHandle::new(),
+            hscroll: [px(0.); 2],
+            diff_width: Rc::new(Cell::new(px(0.))),
+            max_cols: 0,
         };
         app.refresh_commit_lines();
         app.reload_comments();
@@ -831,6 +842,16 @@ impl ReviewApp {
                 ignored: self.ignored.contains(f.path()),
             })
             .collect();
+        self.max_cols = self
+            .files
+            .iter()
+            .flat_map(|f| f.hunks.iter().flat_map(|h| h.lines.iter()))
+            .map(|l| l.text.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        if layout_changed || !keep_scroll {
+            self.hscroll = [px(0.); 2];
+        }
         let top = self.list.logical_scroll_top();
         let spot = self.spot_at(top.item_ix);
         let n = rows.len();
@@ -1724,11 +1745,40 @@ impl ReviewApp {
         let sel = self.sel.clone();
         let composer = self.composer.clone();
         let app = cx.weak_entity();
-        list(self.list.clone(), move |ix, _window, _cx| {
-            view::render_row(ix, &shared, sel.as_ref(), composer.as_ref(), &app)
+        let hscroll = self.hscroll;
+        let width = self.diff_width.clone();
+        let rows = list(self.list.clone(), move |ix, _window, _cx| {
+            view::render_row(ix, &shared, sel.as_ref(), composer.as_ref(), hscroll, &app)
         })
-        .size_full()
-        .into_any_element()
+        .size_full();
+        // The list is as wide as the pane, so a zero-cost canvas over it tells us how much code fits.
+        let probe = gpui::canvas(move |bounds, _, _| width.set(bounds.size.width), |_, _, _, _| {}).absolute().size_full();
+        gpui::div().relative().size_full().child(rows).child(probe).into_any_element()
+    }
+
+    /// Room for code in one half of the diff: the rest of the row once its gutters are out.
+    fn code_width(&self) -> Pixels {
+        let full = self.diff_width.get();
+        match self.layout {
+            Layout::Unified => full - px(view::UNIFIED_CHROME),
+            Layout::Split => (full - px(funnel::GUTTER)) / 2. - px(view::SPLIT_CHROME),
+        }
+    }
+
+    /// Scroll one half of the diff sideways by `dx` (a wheel delta: positive moves the content right).
+    pub fn scroll_x(&mut self, half: usize, dx: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let font = gpui::font(theme::MONO);
+        let advance = window
+            .text_system()
+            .advance(window.text_system().resolve_font(&font), px(theme::FONT_PX), 'm')
+            .map_or(px(theme::FONT_PX * 0.6), |s| s.width);
+        let reach = (advance * self.max_cols as f32 - self.code_width()).max(px(0.));
+        let at = &mut self.hscroll[half.min(1)];
+        let next = (*at - dx).max(px(0.)).min(reach);
+        if next != *at {
+            *at = next;
+            cx.notify();
+        }
     }
 }
 
@@ -2926,5 +2976,60 @@ mod tests {
         }
         let up = window.update(cx, |app, _, _| app.list.logical_scroll_top().item_ix).unwrap();
         assert!(up < deep, "Shift-Tab left the list at row {up} (was {deep}); it isn't following focus back");
+    }
+    /// Scroll the wheel sideways at each height down the window until some row takes it.
+    fn wheel_sideways(cx: &mut VisualTestContext, x: f32, dx: f32) {
+        for y in (80..600).step_by(10) {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(px(x), px(y as f32)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(dx), px(0.))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn long_lines_scroll_sideways(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        write(d, "a.txt", "short\n");
+        git(d, &["add", "."]);
+        git(d, &["commit", "-qm", "base"]);
+        git(d, &["checkout", "-qb", "feat"]);
+        write(d, "a.txt", &format!("short\n{}\n", "wide ".repeat(400)));
+        git(d, &["commit", "-qam", "long line"]);
+        let review = Review::load(Repo::discover(d).unwrap(), Some("main"), None, 3).unwrap();
+        let store = review.store().unwrap();
+        let window = cx.add_window(|window, cx| ReviewApp::new(review, store, Launch::default(), window, cx));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        settle(&window, cx);
+
+        // Unified: one offset; the wheel moves it, and it stops at the end of the longest line.
+        wheel_sideways(cx, 400., -30.);
+        settle(&window, cx);
+        let at = window.update(cx, |app, _, _| app.hscroll[0]).unwrap();
+        assert!(at > px(0.), "a sideways wheel over the diff must scroll it");
+        for _ in 0..100 {
+            wheel_sideways(cx, 400., -400.);
+        }
+        settle(&window, cx);
+        let (end, reach) = window.update(cx, |app, _, _| (app.hscroll[0], px(7.0 * 2000.) )).unwrap();
+        assert!(end > at && end < reach, "stops at the end of the line, not further: {end:?}");
+        wheel_sideways(cx, 400., 100_000.);
+        settle(&window, cx);
+        assert_eq!(window.update(cx, |app, _, _| app.hscroll[0]).unwrap(), px(0.), "and back to the start");
+
+        // Split: each half scrolls on its own.
+        window.update(cx, |app, _, cx| app.set_layout(Layout::Split, cx)).unwrap();
+        settle(&window, cx);
+        let width = window.update(cx, |app, _, _| app.diff_width.get()).unwrap();
+        wheel_sideways(cx, f32::from(width) * 0.9, -50.);
+        settle(&window, cx);
+        let [left, right] = window.update(cx, |app, _, _| app.hscroll).unwrap();
+        assert!(right > px(0.) && left == px(0.), "only the half under the pointer moves: {left:?} {right:?}");
     }
 }
