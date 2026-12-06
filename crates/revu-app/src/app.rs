@@ -241,6 +241,7 @@ pub struct ReviewApp {
     pub tour_error: Option<String>,
     pub tour_open: bool,
     pub tour_page: usize,
+    pub tour_location: usize,
     pub tour_stale: bool,
     pub tour_content: Vec<crate::tour::Markdown>,
     pub tour_scroll: ScrollHandle,
@@ -363,6 +364,7 @@ impl ReviewApp {
             tour_error: None,
             tour_open,
             tour_page: 0,
+            tour_location: 0,
             tour_stale: false,
             tour_content: Vec::new(),
             tour_scroll: ScrollHandle::new(),
@@ -772,6 +774,7 @@ impl ReviewApp {
                     });
                     self.tour = tour;
                     self.tour_page = 0;
+                    self.tour_location = 0;
                     self.tour_scroll.set_offset(gpui::point(px(0.), px(0.)));
                     return true;
                 }
@@ -788,20 +791,34 @@ impl ReviewApp {
     }
 
     pub fn tour_goto(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.tour_goto_location(page, 0, cx);
+    }
+
+    pub fn tour_goto_location(&mut self, page: usize, location: usize, cx: &mut Context<Self>) {
         if self.composer.is_some() {
             self.error = Some("Send or cancel your comment before changing tour stops".into());
             return cx.notify();
         }
         let Some(tour) = &self.tour else { return };
-        self.tour_page = page.min(tour.stops.len());
-        self.tour_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        let page = page.min(tour.stops.len());
+        if page != self.tour_page {
+            self.tour_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        self.tour_page = page;
+        self.tour_location = location;
         // Stale line numbers must never look like current anchors.
         if self.tour_stale || self.tour_error.is_some() || self.tour_page == 0 { return cx.notify(); }
         let stop = tour.stops[self.tour_page - 1].clone();
+        let anchor = if location == 0 {
+            revu_core::tour::TourLocation { path: stop.path, side: stop.side, start_line: stop.start_line, end_line: stop.end_line }
+        } else {
+            let Some(anchor) = stop.related.get(location - 1) else { return cx.notify(); };
+            anchor.clone()
+        };
         self.set_mode(ViewMode::Branch, cx);
-        let target = self.review.files.iter().find(|f| match stop.side {
-            Side::Old => f.old_path.as_deref() == Some(stop.path.as_str()),
-            Side::New => f.new_path.as_deref() == Some(stop.path.as_str()),
+        let target = self.review.files.iter().find(|f| match anchor.side {
+            Side::Old => f.old_path.as_deref() == Some(anchor.path.as_str()),
+            Side::New => f.new_path.as_deref() == Some(anchor.path.as_str()),
         }).map(|f| f.path().to_string());
         let Some(path) = target else { return cx.notify(); };
         if self.hides(&path) { self.set_show_ignored(true, cx); }
@@ -811,15 +828,15 @@ impl ReviewApp {
             self.files[fi].reveal_all(text);
             self.expanded.insert(path.clone());
         }
-        self.sel = Some(Sel { path, side: stop.side, anchor: stop.start_line, head: stop.end_line });
+        self.sel = Some(Sel { path, side: anchor.side, anchor: anchor.start_line, head: anchor.end_line });
         self.rebuild(true);
         let row = self.shared.rows.iter().position(|row| {
             let line = match row {
                 Row::Line(f, h, l) if *f == fi => Some(&self.files[*f].hunks[*h].lines[*l]),
-                Row::Split(f, h, sr) if *f == fi => match stop.side { Side::Old => sr.left, Side::New => sr.right }.map(|l| &self.files[*f].hunks[*h].lines[l]),
+                Row::Split(f, h, sr) if *f == fi => match anchor.side { Side::Old => sr.left, Side::New => sr.right }.map(|l| &self.files[*f].hunks[*h].lines[l]),
                 _ => None,
             };
-            line.is_some_and(|l| match stop.side { Side::Old => l.old_lineno, Side::New => l.new_lineno } == Some(stop.start_line))
+            line.is_some_and(|l| match anchor.side { Side::Old => l.old_lineno, Side::New => l.new_lineno } == Some(anchor.start_line))
         });
         if let Some(row) = row { self.list.scroll_to(ListOffset { item_ix: row.saturating_sub(3), offset_in_item: px(0.) }); }
         cx.notify();
@@ -1208,6 +1225,7 @@ impl ReviewApp {
                         this.mode = ViewMode::Branch;
                         this.tour_open = tour;
                         this.tour_page = 0;
+                        this.tour_location = 0;
                         this.tour = None;
                         this.tour_content.clear();
                         this.collapsed.clear();
@@ -2107,6 +2125,7 @@ mod tests {
                 stops: vec![revu_core::TourStop {
                     title: "Return users".into(), body: "The list is now typed.".into(),
                     path: "src/users.rs".into(), side: Side::New, start_line: 2, end_line: 3,
+                    related: vec![revu_core::tour::TourLocation { path: "src/users.rs".into(), side: Side::New, start_line: 1, end_line: 1 }],
                 }],
             };
             tour.save(&app.review).unwrap();
@@ -2121,6 +2140,8 @@ mod tests {
             assert!(!app.hides("src/users.rs"));
             assert_eq!(app.sel.as_ref().unwrap().range(), (2, 3));
             assert_eq!(app.sel.as_ref().unwrap().path, "src/users.rs");
+            app.tour_goto_location(1, 1, cx);
+            assert_eq!(app.sel.as_ref().unwrap().range(), (1, 1));
             app.set_layout(Layout::Split, cx);
             app.tour_goto(1, cx);
             assert_eq!(app.sel.as_ref().unwrap().range(), (2, 3));
@@ -2776,8 +2797,8 @@ mod tests {
 
         let stops = tab_cycle(&window, cx);
         for id in [
-            "open-pr", "open-palette", "open-settings", "toggle-tour", "theme-light", "theme-dark",
-            "layout-unified", "layout-split", "chip", "fold-all", "dir", "file", "resolve",
+            "open-pr", "open-palette", "open-settings", "theme-light", "theme-dark",
+            "layout-unified", "layout-split", "chip", "files-tab", "tour-tab", "fold-all", "dir", "file", "resolve",
         ] {
             assert!(has(&stops, id), "Tab never reaches `{id}`: {stops:?}");
         }

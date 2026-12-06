@@ -234,6 +234,12 @@ fn tour_round_trip_validation_and_staleness() {
     assert_eq!(Tour::load(&review.repo, &review.range).unwrap(), Some(tour.clone()));
     assert!(!tour.is_stale(&review.range));
     let original = tour.clone();
+    tour.stops[0].related.push(revu_core::tour::TourLocation {
+        path: "missing.rs".into(), side: Side::New, start_line: 1, end_line: 1,
+    });
+    assert!(tour.save(&review).is_err());
+    assert_eq!(Tour::load(&review.repo, &review.range).unwrap(), Some(original.clone()));
+    tour = original.clone();
     for (path, start, end) in [("../outside", 1, 1), ("lib.rs", 0, 1), ("lib.rs", 3, 2), ("lib.rs", 1, 999)] {
         tour.stops[0].path = path.into();
         tour.stops[0].start_line = start;
@@ -325,7 +331,8 @@ fn pending_review_includes_staged_unstaged_and_untracked_without_changing_git_st
     store.save().unwrap();
     assert_eq!(fresh.store().unwrap().comments.len(), 1);
     let mut tour = Tour { title: "Pending tour".into(), body: "Overview".into(),
-        stops: vec![TourStop { title: "New file".into(), body: "Why".into(), path: "untracked.rs".into(), side: Side::New, start_line: 1, end_line: 1 }],
+        stops: vec![TourStop { title: "New file".into(), body: "Why".into(), path: "untracked.rs".into(), side: Side::New, start_line: 1, end_line: 1,
+            related: vec![revu_core::tour::TourLocation { path: "staged.rs".into(), side: Side::New, start_line: 1, end_line: 1 }] }],
         head_sha: String::new(), merge_base: String::new() };
     tour.save(&review).unwrap();
     assert!(!Tour::load(&fresh.repo, &fresh.range).unwrap().unwrap().is_stale(&fresh.range));

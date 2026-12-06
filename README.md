@@ -211,9 +211,11 @@ result with `revu tour import tour.json` (or `revu tour import -` for stdin).
 Use the same `-C`, `--base`, and `--head` options as the review. Generation happens
 in your agent; revu needs no model credentials. `revu tour show` exports the saved JSON.
 
-The viewer's **Tour** button opens an overview and ordered stops beside the diff.
-Previous/next or the overview's stop list navigates the tour. Each stop jumps to and
-selects its code range, revealing context and ignored files when needed. Markdown
+The viewer's **Files** and **Tour** tabs switch the navigation pane beside the diff.
+The tour has an overview and ordered stops grouped by why related code changed.
+Previous/next or the overview's stop list navigates the tour. Each stop has a main
+code range and may link to more ranges across files. Click a range to jump to and
+select it, revealing context and ignored files when needed. Markdown
 headings, emphasis, lists, quotes, code blocks, and tables render natively; fenced
 `mermaid` blocks render diagrams locally. Invalid diagrams show an error and their
 source. HTML is inert, remote images are not fetched, and link destinations display
@@ -237,14 +239,18 @@ Tours use this JSON format (paths and line numbers must exist in the reviewed di
       "path": "src/auth.rs",
       "side": "new",
       "start_line": 10,
-      "end_line": 20
+      "end_line": 20,
+      "related": [
+        {"path": "src/session.rs", "side": "new", "start_line": 3, "end_line": 12}
+      ]
     }
   ]
 }
 ````
 
 Use `side: "old"` for merge-base lines, including removed code; `"new"` uses head
-lines. For renames, use the path on that side. Imports validate every stop before
+lines. For renames, use the path on that side. `related` is optional, so older tours
+still load. Imports validate every anchor before
 replacing the previous tour and stamp the head and merge-base commits. Stored tours
 live under `.git/revu/tours/`, keyed by branch, and appear in the open viewer within
 2 seconds. A commit mismatch displays a warning and disables code jumps. Reopen the

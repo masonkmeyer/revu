@@ -786,10 +786,9 @@ impl Render for ReviewApp {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.sidebar(cx))
+                    .child(if self.tour_open { self.tour_panel(cx).into_any_element() } else { self.sidebar(cx).into_any_element() })
                     .child(div().flex_1().min_w_0().h_full().child(diff))
-                    .children(self.diff_search_panel(cx))
-                    .children(self.tour_panel(cx)),
+                    .children(self.diff_search_panel(cx)),
             )
             .child(self.status_bar())
             .children(self.palette_overlay(cx))
@@ -860,11 +859,10 @@ impl ReviewApp {
                         }))))))
     }
 
-    fn tour_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if !self.tour_open { return None; }
+    fn tour_panel(&self, cx: &mut Context<Self>) -> Div {
         let mut panel = div().w(px(410.)).flex_none().h_full().flex().flex_col()
-            .border_l_1().border_color(theme::border()).bg(theme::panel())
-            .child(div().p(px(16.)).font_weight(FontWeight::BOLD).child("Change tour"));
+            .border_r_1().border_color(theme::border()).bg(theme::panel())
+            .child(self.review_tabs(cx));
         if let Some(error) = &self.tour_error {
             panel = panel.child(div().p(px(16.)).text_color(theme::rem_fg()).child(error.clone()));
         }
@@ -873,10 +871,10 @@ impl ReviewApp {
                 Some(revu_core::SourceControl::GitHub(pr)) => format!("revu --pr {} tour import <file.json>", pr.url()),
                 None => "revu tour import <file.json>".into(),
             };
-            return Some(panel.child(div().p(px(16.)).flex().flex_col().gap(px(12.))
+            return panel.child(div().p(px(16.)).flex().flex_col().gap(px(12.))
                 .child("Ask your agent to create a tour of this branch.")
                 .child(div().font_family(MONO).child("revu tour prompt"))
-                .child(format!("In this repository, the agent imports its tour with {import}. It appears here automatically. Customize the prompt in Settings."))));
+                .child(format!("In this repository, the agent imports its tour with {import}. It appears here automatically. Customize the prompt in Settings.")));
         };
         let page = self.tour_page;
         let stop = page.checked_sub(1).and_then(|i| tour.stops.get(i));
@@ -894,14 +892,21 @@ impl ReviewApp {
             .child(div().id("tour-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.tour_scroll)
                 .p(px(16.)).flex().flex_col().gap(px(16.))
                 .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).child(title.clone()))
-                .children(stop.map(|s| div().text_color(theme::accent()).font_family(MONO).text_size(px(11.))
-                    .child(format!("{}:{}-{} ({:?})", s.path, s.start_line, s.end_line, s.side))))
                 .children(self.tour_content.get(page).map(|m| m.render()))
+                .children(stop.map(|s| div().flex().flex_col().gap(px(6.))
+                    .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme::dim()).child("RELATED CODE"))
+                    .children(std::iter::once((s.path.as_str(), s.side, s.start_line, s.end_line))
+                        .chain(s.related.iter().map(|r| (r.path.as_str(), r.side, r.start_line, r.end_line)))
+                        .enumerate().map(|(i, (path, side, start, end))| {
+                            button(("tour-location", i), &format!("{}:{}-{} ({:?}){}", path, start, end, side,
+                                if i == self.tour_location { "  ◀" } else { "" }), theme::accent(),
+                                cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto_location(page, i, cx)))
+                        }))))
                 .children((page == 0).then(|| div().flex().flex_col().gap(px(8.)).children(tour.stops.iter().enumerate().map(|(i, s)| {
                     button(("tour-stop", i), &format!("{}. {}", i + 1, s.title), theme::accent(),
                         cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(i + 1, cx)))
                 })))));
-        Some(panel)
+        panel
     }
 
     fn header_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -942,8 +947,6 @@ impl ReviewApp {
             .child(button("open-diff-search", "Find in diff  ⌘F", theme::accent(),
                 cx.listener(|this, _ev: &ClickEvent, _w, cx| this.open_diff_search(cx))))
             .child(self.settings_button(cx))
-            .child(button("toggle-tour", if self.tour_open { "Close tour" } else { "Tour" }, theme::accent(),
-                cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_tour(cx))))
             .child(self.theme_toggle(cx))
             .child(self.layout_toggle(cx))
             .when_some(
@@ -971,6 +974,15 @@ impl ReviewApp {
             .border_color(theme::border())
             .child(a)
             .child(b)
+    }
+
+    fn review_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        Self::segmented(
+            Self::segment("files-tab", "Files", !self.tour_open,
+                cx.listener(|this, _ev: &ClickEvent, _w, cx| { if this.tour_open { this.toggle_tour(cx); } })),
+            Self::segment("tour-tab", "Tour", self.tour_open,
+                cx.listener(|this, _ev: &ClickEvent, _w, cx| { if !this.tour_open { this.toggle_tour(cx); } })),
+        )
     }
 
     fn segment(id: &'static str, label: &'static str, on: bool, on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static) -> focus::Tab {
@@ -1142,6 +1154,7 @@ impl ReviewApp {
             .bg(theme::panel())
             .border_r_1()
             .border_color(theme::border())
+            .child(self.review_tabs(cx))
             .child(
                 div()
                     .flex()
