@@ -150,6 +150,10 @@ revu [/path/to/repo] [--base main] [--head my-branch] [--split] [--theme dracula
   view returns to the whole branch; a comment's card flashes so you can see where you landed. Matching is
   `revu_core::search` (best-alignment fuzzy match, unit-tested); `app::tests` drives the palette end-to-end
   with simulated keystrokes.
+- **Find in diff**: press **⌘F** or use the header button to search the displayed diff lines. Matches are
+  highlighted in the code and listed in a side panel; click a match or use Enter / Shift-Enter to jump.
+  The **Regex** toggle (⌘R while the search field is focused) treats the query as a regular expression.
+  Invalid patterns show an error in the panel. Escape closes search and clears its highlights.
 - **File tree**: the sidebar shows the full directory structure of the changed files, expanded by default and
   in the same order as the diff pane. Click a directory to fold it (folded ones show how many files they hide),
   click a file to jump to it, or use *Collapse all / Expand all*. Open comments roll up into their parent

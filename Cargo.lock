@@ -4657,6 +4657,7 @@ dependencies = [
  "gpui",
  "mermaid-rs-renderer",
  "pulldown-cmark",
+ "regex",
  "revu-core",
  "tempfile",
 ]

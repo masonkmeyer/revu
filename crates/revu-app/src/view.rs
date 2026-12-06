@@ -462,7 +462,11 @@ fn cell(
         .iter()
         .map(|&(a, b)| (map[a as usize]..map[b as usize], HighlightStyle { background_color: Some(hl_bg), ..Default::default() }))
         .collect();
-    let styled = StyledText::new(text).with_highlights(combine_highlights(syntax_runs, diff_runs));
+    let search_runs: Vec<_> = shared.search.get(&(fi, hi, li)).into_iter().flatten()
+        .filter(|r| r.end < map.len())
+        .map(|r| (map[r.start]..map[r.end], HighlightStyle { background_color: Some(theme::search_bg()), ..Default::default() }))
+        .collect();
+    let styled = StyledText::new(text).with_highlights(combine_highlights(combine_highlights(syntax_runs, diff_runs), search_runs));
 
     let uncommitted = shared.origins.get(&path).and_then(|o| no.checked_sub(1).and_then(|n| o.get(n as usize)))
         == Some(&LineSource::Uncommitted);
@@ -784,6 +788,7 @@ impl Render for ReviewApp {
                     .min_h_0()
                     .child(self.sidebar(cx))
                     .child(div().flex_1().min_w_0().h_full().child(diff))
+                    .children(self.diff_search_panel(cx))
                     .children(self.tour_panel(cx)),
             )
             .child(self.status_bar())
@@ -794,6 +799,45 @@ impl Render for ReviewApp {
 }
 
 impl ReviewApp {
+    fn diff_search_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let search = self.diff_search.as_ref()?;
+        let _region = focus::region(Scope::Page, Scroller::Handle(search.scroll.clone()));
+        let rows: Vec<_> = search.hits.iter().enumerate().map(|(index, hit)| {
+            let file = &self.files[hit.file];
+            let line = &file.hunks[hit.hunk].lines[hit.line];
+            let no = if line.kind == LineKind::Removed { line.old_lineno } else { line.new_lineno }.unwrap_or(0);
+            let label = format!("{}:{}", file.path(), no);
+            let range = hit.range.clone();
+            let (text, map) = expand_tabs(&line.text);
+            let mark = (map[range.start]..map[range.end], HighlightStyle { background_color: Some(theme::search_bg()), ..Default::default() });
+            let selected = index == search.selected;
+            let click = cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.select_diff_hit(index, cx));
+            tab(("diff-hit", index), move |d| d.flex().flex_col().gap(px(3.)).p(px(9.))
+                .border_b_1().border_color(theme::border()).cursor_pointer()
+                .when(selected, |d| d.bg(theme::accent().opacity(0.14)))
+                .hover(|d| d.bg(theme::raised()))
+                .child(div().text_size(px(10.5)).text_color(theme::dim()).truncate().child(label))
+                .child(div().font_family(MONO).text_size(px(11.)).overflow_hidden().whitespace_nowrap()
+                    .child(StyledText::new(text.clone()).with_highlights(vec![mark.clone()])))
+                .on_click(click))
+        }).collect();
+        Some(div().w(px(330.)).flex_none().h_full().flex().flex_col()
+            .border_l_1().border_color(theme::border()).bg(theme::panel())
+            .child(div().flex().items_center().gap(px(8.)).p(px(10.))
+                .child(div().flex_1().font_weight(FontWeight::BOLD).child("Find in diff"))
+                .child(button("close-diff-search", "×", theme::dim(), cx.listener(|this, _ev: &ClickEvent, _w, cx| this.close_diff_search(cx)))))
+            .child(field("diff-search-field", &self.diff_search_field, |d| d.mx(px(10.)).p(px(8.))
+                .bg(theme::bg()).border_1().border_color(theme::border()).font_family(MONO)
+                .child(if search.query.is_empty() { "Search diff… ▏".to_string() } else { format!("{}▏", search.query) })))
+            .child(div().flex().items_center().gap(px(8.)).p(px(10.))
+                .child(button("diff-regex", if search.regex { ".* Regex on" } else { ".* Regex off" }, theme::accent(),
+                    cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_diff_regex(cx))))
+                .child(div().text_size(px(11.)).text_color(theme::dim()).child(format!("{} matches", search.hits.len()))))
+            .children(search.error.as_ref().map(|e| div().px(px(10.)).text_color(theme::rem_fg()).child(e.clone())))
+            .child(div().id("diff-search-results").flex_1().min_h_0().overflow_y_scroll().track_scroll(&search.scroll).children(rows))
+            .child(div().p(px(8.)).text_size(px(10.5)).text_color(theme::dim()).child("↵ next  ·  ⇧↵ previous  ·  ⌘R regex  ·  esc close")))
+    }
+
     fn pr_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let input = self.pr_input.as_ref()?;
         let _region = focus::region(Scope::Modal, Scroller::Fixed);
@@ -895,6 +939,8 @@ impl ReviewApp {
             .child(div().flex_1())
             .child(button("open-pr", "Open PR", theme::accent(), cx.listener(|this, _ev: &ClickEvent, _w, cx| this.open_pr_input(cx))))
             .child(self.search_button(cx))
+            .child(button("open-diff-search", "Find in diff  ⌘F", theme::accent(),
+                cx.listener(|this, _ev: &ClickEvent, _w, cx| this.open_diff_search(cx))))
             .child(self.settings_button(cx))
             .child(button("toggle-tour", if self.tour_open { "Close tour" } else { "Tour" }, theme::accent(),
                 cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_tour(cx))))
