@@ -1,23 +1,25 @@
 //! Application state and behaviour. Drawing lives in `view.rs`.
 
+use crate::focus;
 use crate::palette::{self, Cmd, Target};
 use crate::{theme, view};
 use gpui::{
-    AnyElement, Context, FocusHandle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, ScrollHandle, Window, list,
+    AnyElement, App, Context, FocusHandle, Hsla, KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, ScrollHandle, Window, list,
     prelude::*, px,
 };
 use revu_core::comments::Store;
 use revu_core::review::human;
 use revu_core::git::split_lines;
+use revu_core::WorkTreeWatcher;
 use revu_core::settings::THEME_SYSTEM;
 use revu_core::{
     AgentComment, CommitInfo, FileDiff, Grow, Kind, LayoutPref, LineSource, Location, Review, Settings, Side, SplitRow, Status,
     SyntaxSpan, syntax,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum ViewMode {
@@ -65,13 +67,22 @@ pub struct Launch {
     /// `--theme`: wins over the saved theme for this run (and isn't saved).
     pub theme: Option<theme::Preset>,
     pub tour: bool,
+    /// Keep a view of pending changes current by watching the working tree.
+    pub watch: bool,
 }
+
+/// How long the working tree must stay quiet before the diff is refreshed. A save, a formatter
+/// pass or a `git checkout` is a burst of events, and one refresh should answer all of them.
+const QUIET: Duration = Duration::from_millis(250);
+/// ...but a tree that never goes quiet (a log file that isn't ignored) still refreshes this often.
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
+/// Prefix of the status-bar message when a refresh fails, so the next success can clear it.
+const REFRESH_FAILED: &str = "Couldn't refresh the diff";
 
 /// The open settings screen.
 pub struct SettingsState {
     /// The ignore pattern being typed.
     pub draft: String,
-    pub editing_prompt: bool,
     pub scroll: ScrollHandle,
 }
 
@@ -92,6 +103,8 @@ impl Sel {
 
 #[derive(Clone)]
 pub struct Composer {
+    /// The comment text area. Typing lands in the composer whenever this or the page itself has focus.
+    pub focus: FocusHandle,
     pub sel: Sel,
     pub text: String,
     pub kind: Kind,
@@ -221,11 +234,32 @@ pub struct ReviewApp {
     flash: Option<String>,
     /// What to call the head in the header: the branch name, not the literal `HEAD`.
     pub head_label: String,
+    /// Where typing goes in each dialog. Each is a real focus target, so Tab can reach it and
+    /// the app can tell a text area from a button by what has focus.
+    pub pr_field: FocusHandle,
+    pub palette_field: FocusHandle,
+    pub prompt_field: FocusHandle,
+    pub draft_field: FocusHandle,
+    /// Focus to take at the next frame. Opening a dialog asks for this; the window isn't at hand there.
+    pending_focus: Option<FocusHandle>,
+    /// Focus last moved by keyboard, so the focus ring shows (a mouse click hides it).
+    keyboard_nav: bool,
+    /// Scroll the focused control into view at the next frame (set by Tab).
+    reveal_next: bool,
+    /// Tab ran off the end of the drawn part of the diff list and is waiting for the next page.
+    list_claim: Option<Rc<focus::Claim>>,
+    pub sidebar_scroll: ScrollHandle,
+    pub strip_scroll: ScrollHandle,
+    /// Keeps the working-tree watcher alive; dropping it stops the events.
+    watcher: Option<WorkTreeWatcher>,
+    /// A refreshed review that arrived while a comment was being written. Swapping the diff
+    /// under the composer would anchor the comment to lines the reviewer never saw, so it waits.
+    pending_review: Option<Review>,
 }
 
 impl ReviewApp {
     pub fn new(review: Review, store: Store, launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let Launch { settings, settings_path, settings_warning, layout, theme: theme_flag, tour: tour_open } = launch;
+        let Launch { settings, settings_path, settings_warning, layout, theme: theme_flag, tour: tour_open, watch } = launch;
         // A flag pins the theme for this run, else the saved choice does, else follow macOS.
         // (An id we don't know, from a newer version's file, counts as "system".)
         // Must be set before any color is computed.
@@ -243,6 +277,17 @@ impl ReviewApp {
             .collect();
         let focus = cx.focus_handle();
         window.focus(&focus);
+        let pr_field = cx.focus_handle().tab_stop(true);
+        let palette_field = cx.focus_handle();
+        let prompt_field = cx.focus_handle().tab_stop(true);
+        let draft_field = cx.focus_handle().tab_stop(true);
+        // Closing a dialog (or anything else that removes the focused control) leaves nothing
+        // focused, and a window with no focus delivers no keys to us. Take it back.
+        cx.on_focus_lost(window, |this, window, cx| {
+            window.focus(&this.focus);
+            cx.notify();
+        })
+        .detach();
         let view_files = review.files.clone();
         let head_label = if let Some(revu_core::SourceControl::GitHub(pr)) = &review.source {
             format!("{}/{} #{} · {}", pr.owner, pr.repo, pr.number, pr.title)
@@ -305,6 +350,18 @@ impl ReviewApp {
             flash: None,
             collapsed: HashSet::new(),
             head_label,
+            watcher: None,
+            pending_review: None,
+            pr_field,
+            palette_field,
+            prompt_field,
+            draft_field,
+            pending_focus: None,
+            keyboard_nav: false,
+            reveal_next: false,
+            list_claim: None,
+            sidebar_scroll: ScrollHandle::new(),
+            strip_scroll: ScrollHandle::new(),
         };
         app.refresh_commit_lines();
         app.reload_comments();
@@ -330,6 +387,9 @@ impl ReviewApp {
             }
         })
         .detach();
+        if watch {
+            app.watch_worktree(cx);
+        }
         app
     }
 
@@ -368,35 +428,49 @@ impl ReviewApp {
     /// Recompute what's on screen from the view's full file list: drop what the ignore patterns
     /// hide, then reload everything that hangs off the list (blame, syntax, text, rows).
     fn apply_filter(&mut self) {
+        self.filter_view();
+        self.expanded.clear();
+        self.sel = None;
+        self.composer = None;
+        self.hover = None; // it described a line in the previous view
+        self.load_origins(&HashSet::new());
+        self.load_sources(&HashSet::new());
+        self.rebuild(false);
+        self.list.scroll_to(ListOffset::default());
+    }
+
+    /// `files` (and the untouched `base_files` copy) from `view_files`, minus what the ignore
+    /// patterns hide.
+    fn filter_view(&mut self) {
         let settings = &self.settings;
         self.ignored = self.view_files.iter().filter(|f| settings.is_ignored(f.path())).map(|f| f.path().to_string()).collect();
         let show = settings.show_ignored;
         self.files = self.view_files.iter().filter(|f| show || !self.ignored.contains(f.path())).cloned().collect();
         self.base_files = self.files.clone();
-        self.expanded.clear();
-        self.sel = None;
-        self.composer = None;
-        self.hover = None; // it described a line in the previous view
-        self.load_origins();
-        self.load_sources();
-        self.rebuild(false);
-        self.list.scroll_to(ListOffset::default());
     }
 
     /// Lines each branch commit contributed, not counting files that are hidden.
     fn refresh_commit_lines(&mut self) {
+        // Pending changes have no commits to tally, and blaming every file to find that out is slow.
+        if self.review.provenance.commits.is_empty() {
+            self.commit_lines.clear();
+            return;
+        }
         let (settings, show) = (&self.settings, self.settings.show_ignored);
         let lines = self.review.lines_by_commit_in(|path| show || !settings.is_ignored(path)).unwrap_or_default();
         self.commit_lines = lines;
     }
 
-    fn load_origins(&mut self) {
-        self.origins.clear();
+    /// Blame every file in view, except those in `reuse`, whose earlier answer still holds.
+    fn load_origins(&mut self, reuse: &HashSet<String>) {
+        let mut old = std::mem::take(&mut self.origins);
         if self.mode != ViewMode::Branch {
             return;
         }
         for f in self.files.iter().filter(|f| f.new_path.is_some() && !f.binary) {
-            if let Ok(o) = self.review.origins(f.path()) {
+            if reuse.contains(f.path()) && let Some(o) = old.remove(f.path()) {
+                self.origins.insert(f.path().to_string(), o);
+            } else if let Ok(o) = self.review.origins(f.path()) {
                 self.origins.insert(f.path().to_string(), o);
             }
         }
@@ -405,7 +479,10 @@ impl ReviewApp {
     /// Read both versions of every file in view. Each is parsed so diff lines can be
     /// colored from the context of their whole file; the head side is also kept as
     /// text, which is what "show more lines" reveals.
-    fn load_sources(&mut self) {
+    ///
+    /// Files in `reuse` keep the text and colors they already have: re-reading and re-parsing
+    /// every file would stall the window each time one of them changes.
+    fn load_sources(&mut self, reuse: &HashSet<String>) {
         let (old_rev, new_rev) = match &self.mode {
             ViewMode::Branch => (self.review.range.merge_base.clone(), self.review.range.head_sha.clone()),
             ViewMode::Commit(sha) => (format!("{sha}^1"), sha.clone()),
@@ -413,6 +490,18 @@ impl ReviewApp {
         let mut map = SyntaxMap::new();
         let mut text = HashMap::new();
         for f in self.files.iter().filter(|f| !f.binary) {
+            if reuse.contains(f.path()) {
+                for side in [Side::Old, Side::New] {
+                    let key = (f.path().to_string(), side);
+                    if let Some(spans) = self.syntax.get(&key) {
+                        map.insert(key, spans.clone());
+                    }
+                }
+                if let Some(lines) = self.text.get(f.path()) {
+                    text.insert(f.path().to_string(), lines.clone());
+                }
+                continue;
+            }
             for (side, rev, path) in [(Side::Old, &old_rev, &f.old_path), (Side::New, &new_rev, &f.new_path)] {
                 let Some(path) = path else { continue };
                 // The old side only matters for coloring, so skip reading what we can't color.
@@ -468,7 +557,140 @@ impl ReviewApp {
         self.store.comments.iter().filter(|c| c.anchor.path == path && c.status == Status::Open).count()
     }
 
+    /// Keep a view of pending changes current: when files in the working tree change, rebuild the
+    /// diff in the background and swap it in. Any other kind of review doesn't move, so there's
+    /// nothing to watch.
+    fn watch_worktree(&mut self, cx: &mut Context<Self>) {
+        if self.review.range.head_ref != "WORKTREE" {
+            return;
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let repo = self.review.repo.clone();
+        match WorkTreeWatcher::start(&repo, move |paths| {
+            let _ = tx.try_send(paths);
+        }) {
+            Ok(watcher) => self.watcher = Some(watcher),
+            Err(e) => {
+                self.error = Some(format!("The diff won't update by itself: {e:#}"));
+                return;
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = rx.recv().await {
+                let mut changed: BTreeSet<PathBuf> = first.into_iter().collect();
+                let started = Instant::now();
+                loop {
+                    cx.background_executor().timer(QUIET).await;
+                    let mut more = false;
+                    while let Ok(paths) = rx.try_recv() {
+                        changed.extend(paths);
+                        more = true;
+                    }
+                    if !more || started.elapsed() >= LONGEST_WAIT {
+                        break;
+                    }
+                }
+                // What's on screen now is what the new diff is compared against. `None` means a
+                // pull request replaced the pending-changes view, which ends the watching.
+                let Ok(Some(range)) = this.update(cx, |t, _| t.watcher.is_some().then(|| t.review.range.clone())) else { break };
+                let changed: Vec<PathBuf> = changed.into_iter().collect();
+                let repo = repo.clone();
+                let result = cx.background_executor().spawn(async move {
+                    // Builds write into ignored directories all day; none of that is a change.
+                    if !repo.any_unignored(&changed) {
+                        return anyhow::Ok(None);
+                    }
+                    Review::refreshed(&repo, &range, 3)
+                }).await;
+                let applied = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(Some(fresh)) => this.offer_review(fresh, cx),
+                        Ok(None) => {}
+                        Err(e) => {
+                            this.error = Some(format!("{REFRESH_FAILED}: {e:#}"));
+                            cx.notify();
+                        }
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A newer review of the same pending changes. It replaces whatever was waiting, so the one
+    /// that eventually lands is always the latest.
+    fn offer_review(&mut self, fresh: Review, cx: &mut Context<Self>) {
+        self.pending_review = Some(fresh);
+        self.apply_pending(cx);
+    }
+
+    /// Swap in the waiting review, unless the reviewer is mid-comment (the 2-second poll retries).
+    fn apply_pending(&mut self, cx: &mut Context<Self>) {
+        if self.composer.is_some() || self.mode != ViewMode::Branch {
+            return;
+        }
+        let Some(fresh) = self.pending_review.take() else { return };
+        self.apply_refreshed(fresh);
+        if self.error.as_deref().is_some_and(|e| e.starts_with(REFRESH_FAILED)) {
+            self.error = None;
+        }
+        cx.notify();
+    }
+
+    /// Make `fresh` the review on screen *without* starting the view over. Opening a branch is
+    /// allowed to reset everything; an update that arrives while someone is reading must not
+    /// scroll them to the top, fold the context they revealed, or redo work for files that
+    /// didn't change.
+    fn apply_refreshed(&mut self, fresh: Review) {
+        // Same base and same file diff means the same text on both sides, so what we know about
+        // that file (blame, colors, lines for "show more") is still right. If the base itself
+        // moved, nothing is trusted.
+        let same_base = fresh.range.merge_base == self.review.range.merge_base;
+        let before: HashMap<&str, &FileDiff> = self.view_files.iter().map(|f| (f.path(), f)).collect();
+        let unchanged: HashSet<String> = if same_base {
+            fresh.files.iter().filter(|f| before.get(f.path()).is_some_and(|old| *old == *f)).map(|f| f.path().to_string()).collect()
+        } else {
+            HashSet::new()
+        };
+        // Context the reviewer revealed survives on files whose diff is unchanged.
+        let mut revealed: HashMap<String, FileDiff> = std::mem::take(&mut self.files)
+            .into_iter()
+            .filter(|f| self.expanded.contains(f.path()) && unchanged.contains(f.path()))
+            .map(|f| (f.path().to_string(), f))
+            .collect();
+        self.expanded = revealed.keys().cloned().collect();
+
+        self.colors = fresh.provenance.commits.iter().enumerate().map(|(i, c)| (c.sha.clone(), theme::commit_color(i))).collect();
+        self.view_files = fresh.files.clone();
+        self.review = fresh;
+        if let Ok(store) = self.review.store() {
+            self.store = store;
+        }
+        self.filter_view();
+        for f in &mut self.files {
+            if let Some(grown) = revealed.remove(f.path()) {
+                *f = grown;
+            }
+        }
+        // A selection survives only if its file didn't change under it; line numbers elsewhere
+        // may have shifted.
+        if self.sel.as_ref().is_some_and(|s| !unchanged.contains(&s.path)) {
+            self.sel = None;
+        }
+        self.hover = None;
+        self.load_origins(&unchanged);
+        self.load_sources(&unchanged);
+        self.refresh_commit_lines();
+        self.reload_comments();
+        self.reload_tour();
+        self.rebuild(true);
+    }
+
     fn refresh_from_disk(&mut self, cx: &mut Context<Self>) {
+        self.apply_pending(cx);
         if self.reload_tour() { cx.notify(); }
         let Ok(fresh) = self.review.store() else { return };
         if fresh.comments != self.store.comments {
@@ -840,7 +1062,9 @@ impl ReviewApp {
     pub fn start_composer(&mut self, cx: &mut Context<Self>) {
         if self.posting_comment { return; }
         if let Some(sel) = self.sel.clone() {
-            self.composer = Some(Composer { sel, text: String::new(), kind: Kind::Confusion, github: self.review.source.is_some(), github_available: self.review.source.is_some(), sending: false });
+            let focus = cx.focus_handle().tab_stop(true);
+            self.pending_focus = Some(focus.clone());
+            self.composer = Some(Composer { focus, sel, text: String::new(), kind: Kind::Confusion, github: self.review.source.is_some(), github_available: self.review.source.is_some(), sending: false });
             self.error = None;
             self.rebuild(true);
             cx.notify();
@@ -869,6 +1093,7 @@ impl ReviewApp {
             self.error = Some("Finish or cancel your comment before opening a PR".into());
         } else {
             self.pr_input = Some(PrInput { text: String::new(), loading: false });
+            self.pending_focus = Some(self.pr_field.clone());
             self.palette = None;
             self.settings_ui = None;
             self.error = None;
@@ -898,6 +1123,9 @@ impl ReviewApp {
                         }
                         this.colors = review.provenance.commits.iter().enumerate()
                             .map(|(i, c)| (c.sha.clone(), theme::commit_color(i))).collect();
+                        // A pull request is pinned; there's no working tree to follow any more.
+                        this.watcher = None;
+                        this.pending_review = None;
                         this.view_files = review.files.clone();
                         this.review = review;
                         this.store = store;
@@ -1017,9 +1245,117 @@ impl ReviewApp {
         }
     }
 
-    pub fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    /// Whether a dialog (or the comment box) is up, taking the keyboard from the page behind it.
+    pub fn modal_open(&self) -> bool {
+        self.pr_input.is_some() || self.settings_ui.is_some() || self.palette.is_some() || self.composer.is_some()
+    }
+
+    /// Called at the top of every render, before any controls are built.
+    pub fn prepare_focus(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        if let Some(handle) = self.pending_focus.take() {
+            window.focus(&handle);
+        }
+        let mut reveal = std::mem::take(&mut self.reveal_next);
+        if let Some(claim) = self.list_claim.take() {
+            if claim.found() {
+                reveal = true;
+            } else if claim.seen() && self.page_list(claim.back()) {
+                // A page with no controls on it (a long run of unchanged lines): keep going.
+                self.list_claim = Some(claim);
+            } else if claim.seen() {
+                // The end of the list: wrap around like Tab does everywhere else.
+                window.focus(&self.focus);
+                if claim.back() { window.focus_prev() } else { window.focus_next() }
+                reveal = true;
+            } else {
+                self.list_claim = Some(claim);
+            }
+        }
+        let claim = self.list_claim.clone();
+        if let Some(claim) = &claim {
+            claim.mark_seen();
+            // Nothing else may redraw after this frame; make sure the claim gets its verdict.
+            window.on_next_frame(|window, _| window.refresh());
+        }
+        focus::begin_frame(self.modal_open(), self.keyboard_nav, reveal, claim);
+    }
+
+    /// Scroll the diff list a page. False if it's already at that end.
+    fn page_list(&self, back: bool) -> bool {
+        let viewport = self.list.viewport_bounds().size.height;
+        let scrolled = -self.list.scroll_px_offset_for_scrollbar().y;
+        let room = self.list.max_offset_for_scrollbar().height - scrolled;
+        if (back && scrolled <= px(0.)) || (!back && room <= px(1.)) {
+            return false;
+        }
+        self.list.scroll_by(if back { -viewport * 0.9 } else { viewport * 0.9 });
+        true
+    }
+
+    /// A mouse press: the focus ring is for keyboard users, so drop it.
+    pub fn pointer_used(&mut self, cx: &mut Context<Self>) {
+        if self.keyboard_nav {
+            self.keyboard_nav = false;
+            cx.notify();
+        }
+    }
+
+    /// Focus is on a button, chip or row, rather than the page or a text area. Those own Enter and
+    /// Space, and don't take typing.
+    fn on_control(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else { return false };
+        let text_areas = [&self.focus, &self.pr_field, &self.palette_field, &self.prompt_field, &self.draft_field];
+        !(text_areas.contains(&&focused) || self.composer.as_ref().is_some_and(|c| c.focus == focused))
+    }
+
+    /// Tab and Shift-Tab. In the palette they step through the results; everywhere else they
+    /// move focus to the next control, wrapping at the ends.
+    fn move_focus(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.keyboard_nav = true;
+        if self.palette.is_some() {
+            return self.move_selection(if back { -1 } else { 1 }, cx);
+        }
+        let from = window.focused(cx);
+        if back {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        // Tabbing out of the diff list while more of it is off screen: its controls aren't drawn
+        // yet, so scroll to them instead of jumping past them.
+        if let (Some(from), Some(to)) = (from, window.focused(cx))
+            && !self.modal_open()
+            && focus::in_list(&from)
+            && !focus::in_list(&to)
+            && self.page_list(back)
+        {
+            window.focus(&from);
+            self.list_claim = Some(focus::Claim::new(back, from));
+            cx.notify();
+            return;
+        }
+        self.reveal_next = true;
+        cx.notify();
+    }
+
+    pub fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        // ⌘, ⌃ and ⌥ with Tab belong to the OS (app and window switching).
+        if k.key == "tab" && !m.platform && !m.control && !m.alt {
+            return self.move_focus(m.shift, window, cx);
+        }
+        if self.on_control(window, cx) {
+            // GPUI clicks the focused control when Enter or Space comes back up. Acting on the
+            // press as well would do it twice (and type a space into a comment).
+            if matches!(k.key.as_str(), "enter" | "space") && !m.modified() {
+                return;
+            }
+            // And a focused button isn't a text box: keep letters out of whatever dialog is open.
+            if self.modal_open() && types_text(k) {
+                return;
+            }
+        }
         if let Some(input) = &mut self.pr_input {
             if input.loading { return; }
             match k.key.as_str() {
@@ -1041,7 +1377,7 @@ impl ReviewApp {
             return self.toggle_settings(cx);
         }
         if self.settings_ui.is_some() {
-            return self.settings_key(ev, cx);
+            return self.settings_key(ev, window, cx);
         }
         if self.palette.is_some() {
             return self.palette_key(ev, cx);
@@ -1059,14 +1395,9 @@ impl ReviewApp {
                         c.text.pop();
                     }
                 }
-                "tab" => {
-                    c.kind = match c.kind {
-                        Kind::Confusion => Kind::Question,
-                        Kind::Question => Kind::Concern,
-                        Kind::Concern => Kind::Note,
-                        Kind::Note => Kind::Confusion,
-                    }
-                }
+                // Tab walks the controls now, so changing the type moves to ⌘[ and ⌘].
+                "]" if m.platform => c.kind = cycle_kind(c.kind, false),
+                "[" if m.platform => c.kind = cycle_kind(c.kind, true),
                 "v" if m.platform => {
                     if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
                         c.text.push_str(&t);
@@ -1104,7 +1435,8 @@ impl ReviewApp {
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.palette = None;
         if self.settings_ui.is_none() {
-            self.settings_ui = Some(SettingsState { draft: String::new(), editing_prompt: false, scroll: ScrollHandle::new() });
+            self.settings_ui = Some(SettingsState { draft: String::new(), scroll: ScrollHandle::new() });
+            self.pending_focus = Some(self.draft_field.clone());
         }
         cx.notify();
     }
@@ -1166,13 +1498,15 @@ impl ReviewApp {
         cx.notify();
     }
 
-    fn settings_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn settings_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
         let Some(ui) = &mut self.settings_ui else { return };
-        if ui.editing_prompt {
+        // Typing goes to the prompt while it has focus, and to the pattern box otherwise.
+        if self.prompt_field.is_focused(window) {
             match k.key.as_str() {
-                "escape" => ui.editing_prompt = false,
+                // Finishing the edit hands focus to the pattern box, still inside the sheet.
+                "escape" => window.focus(&self.draft_field),
                 "enter" => self.settings.tour_prompt.push('\n'),
                 "backspace" if m.platform => self.settings.tour_prompt.clear(),
                 "backspace" => { self.settings.tour_prompt.pop(); }
@@ -1222,6 +1556,7 @@ impl ReviewApp {
             let sections = palette::search(self, "");
             self.settings_ui = None;
             self.palette = Some(PaletteState { query: String::new(), selected: 0, sections, scroll: ScrollHandle::new() });
+            self.pending_focus = Some(self.palette_field.clone());
             cx.notify();
         }
     }
@@ -1397,6 +1732,24 @@ impl ReviewApp {
     }
 }
 
+/// The next (or, `back`, previous) comment type, wrapping.
+fn cycle_kind(kind: Kind, back: bool) -> Kind {
+    const ALL: [Kind; 4] = [Kind::Confusion, Kind::Question, Kind::Concern, Kind::Note];
+    let at = ALL.iter().position(|k| *k == kind).unwrap_or(0);
+    ALL[(at + if back { ALL.len() - 1 } else { 1 }) % ALL.len()]
+}
+
+/// Would this key press put a character in (or take one out of) a text box?
+fn types_text(k: &Keystroke) -> bool {
+    let m = k.modifiers;
+    match k.key.as_str() {
+        "enter" | "escape" | "tab" => false,
+        "backspace" => true,
+        "v" if m.platform => true,
+        _ => k.key_char.is_some() && !m.platform && !m.control,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1559,8 +1912,10 @@ mod tests {
             app.tour_goto(1, cx);
             assert!(app.sel.is_none(), "stale tour must not select current code");
             app.open_settings(cx);
-            app.settings_ui.as_mut().unwrap().editing_prompt = true;
         }).unwrap();
+        // Editing the prompt means it has focus (a click or Tab puts it there).
+        cx.run_until_parked();
+        window.update(cx, |app, window, _| window.focus(&app.prompt_field)).unwrap();
         cx.simulate_keystrokes("cmd-backspace");
         cx.simulate_input("Explain the architecture");
         cx.simulate_keystrokes("enter");
@@ -1984,6 +2339,7 @@ mod tests {
             layout: Some(Layout::Unified),
             theme: Some(theme::Preset::Light),
             tour: false,
+            watch: false,
         };
         let window = cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx));
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
@@ -1999,5 +2355,576 @@ mod tests {
         let launch = Launch { settings: bad, settings_warning: none, ..Launch::default() };
         let window = cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx));
         window.update(cx, |app, _, _| assert!(app.follow_system)).unwrap();
+    }
+
+    /// `notes/long.txt` as committed (edits at 10 and 60), plus an uncommitted edit at `extra`.
+    fn pending_long(extra: &[usize]) -> String {
+        (1..=100)
+            .map(|i| match i {
+                10 | 60 => format!("line {i} edited\n"),
+                _ if extra.contains(&i) => format!("line {i} pending\n"),
+                _ => format!("line {i}\n"),
+            })
+            .collect()
+    }
+
+    fn open_pending(tmp: &tempfile::TempDir, watch: bool, cx: &mut TestAppContext) -> gpui::WindowHandle<ReviewApp> {
+        let review = Review::load(Repo::discover(tmp.path()).unwrap(), None, Some("WORKTREE"), 3).unwrap();
+        let store = review.store().unwrap();
+        let launch = Launch { theme: Some(theme::Preset::Light), watch, ..Launch::default() };
+        cx.add_window(|window, cx| ReviewApp::new(review, store, launch, window, cx))
+    }
+
+    /// What the watcher does once the tree has gone quiet, minus the waiting.
+    fn refresh_now(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext) {
+        window
+            .update(cx, |app, _, cx| {
+                let (repo, range) = (app.review.repo.clone(), app.review.range.clone());
+                if let Some(fresh) = Review::refreshed(&repo, &range, 3).unwrap() {
+                    app.offer_review(fresh, cx);
+                }
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_changes_refresh_without_losing_your_place(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = long_fixture();
+        let dir = tmp.path();
+        write(dir, "notes/long.txt", &pending_long(&[30]));
+        let window = open_pending(&tmp, false, cx);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let long = "notes/long.txt";
+        assert_eq!(paths(&window, cx), [long]);
+
+        // Show the whole file and click a line in it.
+        window.update(cx, |app, _, cx| app.toggle_full(0, cx)).unwrap();
+        window.update(cx, |app, _, cx| app.click_line(long.into(), Side::New, 5, false, cx)).unwrap();
+        let whole = shape(&window, cx, long);
+        assert_eq!((whole.0, whole.1), (1, 0));
+
+        // A different file changes: it appears, and nothing about `long.txt` moves.
+        write(dir, "readme.txt", "hello\n");
+        refresh_now(&window, cx);
+        assert_eq!(paths(&window, cx), [long, "readme.txt"]);
+        assert_eq!(shape(&window, cx, long), whole, "revealed context survives");
+        window.update(cx, |app, _, _| assert_eq!(app.sel.as_ref().map(|s| s.range()), Some((5, 5)))).unwrap();
+
+        // Nothing changed since: no work, no reset.
+        refresh_now(&window, cx);
+        assert_eq!(shape(&window, cx, long), whole);
+
+        // The file itself changes: its diff is new, so the stale selection and reveal go.
+        write(dir, "notes/long.txt", &pending_long(&[30, 80]));
+        refresh_now(&window, cx);
+        let (hunks, hidden, _) = shape(&window, cx, long);
+        assert_eq!(hunks, 2);
+        assert!(hidden > 0, "it starts from the changes again");
+        window.update(cx, |app, _, _| assert!(app.sel.is_none() && app.expanded.is_empty())).unwrap();
+
+        // Mid-comment the diff is held back, so the comment lands on the lines it was written on.
+        window.update(cx, |app, _, cx| {
+            app.click_line("readme.txt".into(), Side::New, 1, false, cx);
+            app.start_composer(cx);
+            assert!(app.composer.is_some());
+        }).unwrap();
+        write(dir, "readme.txt", "hello again\n");
+        refresh_now(&window, cx);
+        window.update(cx, |app, _, _| {
+            assert!(app.pending_review.is_some());
+            let readme = app.files.iter().find(|f| f.path() == "readme.txt").unwrap();
+            assert!(readme.hunks[0].lines.iter().any(|l| l.text == "hello"), "still the diff the reviewer saw");
+        }).unwrap();
+        // The next poll after the comment is done picks it up.
+        window.update(cx, |app, _, cx| {
+            app.composer = None;
+            app.refresh_from_disk(cx);
+            assert!(app.pending_review.is_none());
+            let readme = app.files.iter().find(|f| f.path() == "readme.txt").unwrap();
+            assert!(readme.hunks[0].lines.iter().any(|l| l.text == "hello again"));
+        }).unwrap();
+
+        // Committing moves the base itself; the review follows it and empties out.
+        let before = window.update(cx, |app, _, _| app.review.range.base_sha.clone()).unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "land it"]);
+        refresh_now(&window, cx);
+        assert!(paths(&window, cx).is_empty());
+        window.update(cx, |app, _, _| assert_ne!(app.review.range.base_sha, before)).unwrap();
+    }
+
+    #[gpui::test]
+    fn editing_a_file_updates_the_open_diff(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = long_fixture();
+        let dir = tmp.path();
+        let window = open_pending(&tmp, true, cx);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        assert!(paths(&window, cx).is_empty());
+
+        // The OS delivers events on its own thread, so poll in real time while stepping the
+        // test clock past the quiet period.
+        let wait_for = |want: Vec<&str>, cx: &mut VisualTestContext| {
+            for _ in 0..200 {
+                cx.executor().advance_clock(Duration::from_millis(300));
+                cx.run_until_parked();
+                if paths(&window, cx) == want {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("diff never became {want:?}, is {:?}", paths(&window, cx));
+        };
+        write(dir, "readme.txt", "edited while open\n");
+        wait_for(vec!["readme.txt"], cx);
+        // Ignored files are not part of the diff, so writing one changes nothing.
+        write(dir, ".gitignore", "*.log\n");
+        write(dir, "build.log", "noise\n");
+        wait_for(vec![".gitignore", "readme.txt"], cx);
+        std::fs::remove_file(dir.join("readme.txt")).unwrap();
+        git(dir, &["checkout", "--", "readme.txt"]);
+        wait_for(vec![".gitignore"], cx);
+    }
+
+    // ── keyboard focus ──────────────────────────────────────────────────────
+
+    /// Where focus is: `"page"` for the review itself, else the element path of the focused control.
+    fn at(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext) -> String {
+        window
+            .update(cx, |app, window, cx| {
+                if app.focus.is_focused(window) {
+                    "page".to_string()
+                } else {
+                    focus::seen::focused_path(window, cx).unwrap_or_else(|| "nowhere".into())
+                }
+            })
+            .unwrap()
+    }
+
+    /// Is focus on the control with this id (the last part of its path)?
+    fn on(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext, id: &str) -> bool {
+        at(window, cx).rsplit('/').next().is_some_and(|last| last.contains(&format!("\"{id}\"")))
+    }
+
+    /// One key press, as a keyboard does it: Enter and Space also come back up, and that is
+    /// when a focused control is clicked.
+    fn press(cx: &mut VisualTestContext, key: &str) {
+        cx.simulate_keystrokes(key);
+        if matches!(key, "enter" | "space") {
+            cx.simulate_event(gpui::KeyUpEvent { keystroke: Keystroke::parse(key).unwrap() });
+        }
+    }
+
+    /// Tab until focus is back where it started; every stop visited, in order.
+    fn tab_cycle(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext) -> Vec<String> {
+        press(cx, "tab");
+        let first = at(window, cx);
+        assert_ne!(first, "page", "Tab must leave the page and land on a control");
+        let mut stops = vec![first.clone()];
+        for _ in 0..600 {
+            press(cx, "tab");
+            let here = at(window, cx);
+            if here == first {
+                return stops;
+            }
+            assert!(!stops.contains(&here), "Tab visited {here} twice before wrapping: {stops:?}");
+            stops.push(here);
+        }
+        panic!("Tab never wrapped around: {stops:?}");
+    }
+
+    fn has(stops: &[String], id: &str) -> bool {
+        stops.iter().any(|s| s.rsplit('/').next().is_some_and(|last| last.contains(&format!("\"{id}\""))))
+    }
+
+    #[gpui::test]
+    fn tab_visits_every_page_control_and_wraps(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Preset::Light);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        assert_eq!(at(&window, cx), "page");
+
+        let stops = tab_cycle(&window, cx);
+        for id in [
+            "open-pr", "open-palette", "open-settings", "toggle-tour", "theme-light", "theme-dark",
+            "layout-unified", "layout-split", "chip", "fold-all", "dir", "file", "resolve",
+        ] {
+            assert!(has(&stops, id), "Tab never reaches `{id}`: {stops:?}");
+        }
+        // The header comes before the sidebar, and the sidebar before the diff.
+        let first = |id: &str| stops.iter().position(|s| s.rsplit('/').next().is_some_and(|l| l.contains(&format!("\"{id}\"")))).unwrap();
+        assert!(first("open-pr") < first("chip") && first("chip") < first("fold-all") && first("fold-all") < first("resolve"));
+        // A file whose every line is already showing has nothing to toggle, so its header isn't a stop.
+        assert!(!has(&stops, "file-head"), "{stops:?}");
+
+        // Shift-Tab walks the same stops backwards.
+        press(cx, "shift-tab");
+        assert_eq!(at(&window, cx), *stops.last().unwrap(), "from the first stop, back wraps to the last");
+        press(cx, "shift-tab");
+        assert_eq!(at(&window, cx), stops[stops.len() - 2]);
+    }
+
+    #[gpui::test]
+    fn enter_and_space_press_the_focused_control(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Preset::Light);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        while !on(&window, cx, "layout-split") {
+            press(cx, "tab");
+        }
+        assert_eq!(window.update(cx, |app, _, _| app.layout).unwrap(), Layout::Unified);
+        press(cx, "space");
+        assert_eq!(window.update(cx, |app, _, _| app.layout).unwrap(), Layout::Split, "space presses a focused button");
+        assert!(on(&window, cx, "layout-split"), "pressing a control keeps focus on it");
+        press(cx, "shift-tab");
+        assert!(on(&window, cx, "layout-unified"));
+        press(cx, "enter");
+        assert_eq!(window.update(cx, |app, _, _| app.layout).unwrap(), Layout::Unified, "so does enter");
+
+        // A page shortcut still works from a focused control.
+        press(cx, "s");
+        assert_eq!(window.update(cx, |app, _, _| app.layout).unwrap(), Layout::Split);
+    }
+
+    #[gpui::test]
+    fn the_pr_dialog_traps_focus_and_routes_typing(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Preset::Light);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let page = tab_cycle(&window, cx);
+        window.update(cx, |app, window, _| window.focus(&app.focus)).unwrap();
+
+        while !on(&window, cx, "open-pr") {
+            press(cx, "tab");
+        }
+        press(cx, "enter");
+        assert!(window.update(cx, |app, _, _| app.pr_input.is_some()).unwrap());
+        assert!(on(&window, cx, "pr-field"), "opening the dialog puts focus in its text box: {}", at(&window, cx));
+
+        cx.simulate_input("abc");
+        let text = |cx: &mut VisualTestContext| window.update(cx, |app, _, _| app.pr_input.as_ref().unwrap().text.clone()).unwrap();
+        assert_eq!(text(cx), "abc");
+
+        // Tab stays inside the dialog: its text box and three buttons, and nothing from the page.
+        let stops = tab_cycle(&window, cx);
+        for id in ["pr-field", "pr-diff", "pr-tour", "pr-cancel"] {
+            assert!(has(&stops, id), "dialog stop `{id}` missing: {stops:?}");
+        }
+        assert_eq!(stops.len(), 4, "{stops:?}");
+        assert!(stops.iter().all(|s| !page.contains(s)), "focus leaked behind the dialog: {stops:?}");
+
+        // On a button, letters are not text, and Enter belongs to the button.
+        while !on(&window, cx, "pr-tour") {
+            press(cx, "tab");
+        }
+        cx.simulate_input("zzz");
+        assert_eq!(text(cx), "abc");
+        press(cx, "shift-tab");
+        press(cx, "shift-tab");
+        assert!(on(&window, cx, "pr-field"));
+        cx.simulate_input("d");
+        assert_eq!(text(cx), "abcd");
+
+        // Cancel by keyboard, and focus comes home so keys keep working.
+        while !on(&window, cx, "pr-cancel") {
+            press(cx, "tab");
+        }
+        press(cx, "enter");
+        cx.run_until_parked();
+        assert!(window.update(cx, |app, _, _| app.pr_input.is_none()).unwrap());
+        assert_eq!(at(&window, cx), "page", "closing the dialog returns focus to the page");
+        let theme_before = theme::mode();
+        press(cx, "t");
+        assert_ne!(theme::mode(), theme_before, "page shortcuts work again");
+    }
+
+    #[gpui::test]
+    fn settings_tab_order_and_text_areas(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Preset::Light);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let page = tab_cycle(&window, cx);
+        window.update(cx, |app, window, _| window.focus(&app.focus)).unwrap();
+
+        cx.simulate_keystrokes("cmd-,");
+        cx.run_until_parked();
+        assert!(on(&window, cx, "ignore-pattern-input"), "the pattern box is focused on open: {}", at(&window, cx));
+        cx.simulate_input("*.snap");
+        assert_eq!(window.update(cx, |app, _, _| app.settings_ui.as_ref().unwrap().draft.clone()).unwrap(), "*.snap");
+
+        let stops = tab_cycle(&window, cx);
+        for id in [
+            "tour-prompt-input", "reset-tour-prompt", "theme-card", "layout-unified", "layout-split",
+            "show-ignored-switch", "pattern-remove", "ignore-pattern-input", "add-pattern", "reset-ignore",
+        ] {
+            assert!(has(&stops, id), "settings stop `{id}` missing: {stops:?}");
+        }
+        assert!(stops.iter().all(|s| s.contains("settings-box")), "every stop is inside the sheet: {stops:?}");
+        assert!(stops.iter().all(|s| !page.contains(s)), "focus leaked to the page: {stops:?}");
+        let pos = |id: &str| stops.iter().position(|s| s.rsplit('/').next().is_some_and(|l| l.contains(&format!("\"{id}\"")))).unwrap();
+        assert!(pos("tour-prompt-input") < pos("theme-card") && pos("theme-card") < pos("show-ignored-switch"));
+
+        // Typing goes where focus is: the prompt when it has focus...
+        while !on(&window, cx, "tour-prompt-input") {
+            press(cx, "tab");
+        }
+        let prompt = window.update(cx, |app, _, _| app.settings.tour_prompt.clone()).unwrap();
+        cx.simulate_input("Q");
+        assert_eq!(window.update(cx, |app, _, _| app.settings.tour_prompt.clone()).unwrap(), format!("{prompt}Q"));
+        assert_eq!(window.update(cx, |app, _, _| app.settings_ui.as_ref().unwrap().draft.clone()).unwrap(), "*.snap", "not the pattern box");
+        // ...esc finishes editing without closing the sheet...
+        press(cx, "escape");
+        assert!(on(&window, cx, "ignore-pattern-input"));
+        assert!(window.update(cx, |app, _, _| app.settings_ui.is_some()).unwrap());
+        // ...and a button takes no typing at all.
+        while !on(&window, cx, "reset-tour-prompt") {
+            press(cx, "tab");
+        }
+        cx.simulate_input("nope");
+        assert_eq!(window.update(cx, |app, _, _| app.settings_ui.as_ref().unwrap().draft.clone()).unwrap(), "*.snap");
+        assert_eq!(window.update(cx, |app, _, _| app.settings.tour_prompt.clone()).unwrap(), format!("{prompt}Q"));
+        press(cx, "enter");
+        assert_eq!(window.update(cx, |app, _, _| app.settings.tour_prompt.clone()).unwrap(), revu_core::tour::DEFAULT_PROMPT, "Enter pressed Reset prompt");
+
+        // Esc closes the sheet (the draft first clears), and focus returns to the page.
+        press(cx, "escape");
+        press(cx, "escape");
+        cx.run_until_parked();
+        assert!(window.update(cx, |app, _, _| app.settings_ui.is_none()).unwrap());
+        assert_eq!(at(&window, cx), "page");
+    }
+
+    #[gpui::test]
+    fn the_palette_steps_results_with_tab(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Preset::Light);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-k");
+        cx.run_until_parked();
+        let selected = |cx: &mut VisualTestContext| window.update(cx, |app, _, _| app.palette.as_ref().unwrap().selected).unwrap();
+        assert_eq!(selected(cx), 0);
+        press(cx, "tab");
+        assert_eq!(selected(cx), 1);
+        press(cx, "tab");
+        assert_eq!(selected(cx), 2);
+        press(cx, "shift-tab");
+        assert_eq!(selected(cx), 1);
+        press(cx, "shift-tab");
+        press(cx, "shift-tab");
+        assert!(selected(cx) > 2, "Shift-Tab wraps to the last result");
+        assert!(window.update(cx, |app, window, _| app.palette_field.is_focused(window)).unwrap(), "focus stays in the search box");
+        cx.simulate_input("users");
+        assert_eq!(window.update(cx, |app, _, _| app.palette.as_ref().unwrap().query.clone()).unwrap(), "users");
+        press(cx, "escape");
+        cx.run_until_parked();
+        assert_eq!(at(&window, cx), "page");
+    }
+
+    #[gpui::test]
+    fn the_comment_box_owns_tab_and_keeps_text_safe(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = fixture();
+        let window = open(&tmp, cx, theme::Preset::Light);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |app, _, cx| {
+                app.click_line("src/users.rs".into(), Side::New, 2, false, cx);
+                app.start_composer(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(on(&window, cx, "composer-text"), "the comment box starts focused: {}", at(&window, cx));
+        cx.simulate_input("why?");
+        let text = |cx: &mut VisualTestContext| window.update(cx, |app, _, _| app.composer.as_ref().unwrap().text.clone()).unwrap();
+        let kind = |cx: &mut VisualTestContext| window.update(cx, |app, _, _| app.composer.as_ref().unwrap().kind).unwrap();
+        assert_eq!(text(cx), "why?");
+        assert_eq!(kind(cx), Kind::Confusion);
+
+        // Tab moves between the box's controls; it no longer changes the type.
+        let stops = tab_cycle(&window, cx);
+        assert_eq!(kind(cx), Kind::Confusion);
+        for id in ["kind", "composer-text", "cancel", "send"] {
+            assert!(has(&stops, id), "comment box stop `{id}` missing: {stops:?}");
+        }
+        assert_eq!(stops.len(), 7, "four types, the text, cancel, send: {stops:?}");
+        // Nothing from the page behind it can be reached.
+        for forbidden in ["open-pr", "file", "chip", "fold-all", "file-head", "expand"] {
+            assert!(!has(&stops, forbidden), "`{forbidden}` is reachable behind the comment box: {stops:?}");
+        }
+
+        // ⌘] / ⌘[ are the new way to change type.
+        cx.simulate_keystrokes("cmd-]");
+        assert_eq!(kind(cx), Kind::Question);
+        cx.simulate_keystrokes("cmd-[ cmd-[");
+        assert_eq!(kind(cx), Kind::Note);
+
+        // A focused type chip is a button: Space picks it and types nothing.
+        while !on(&window, cx, "kind") {
+            press(cx, "tab");
+        }
+        press(cx, "space");
+        assert_eq!(text(cx), "why?", "space on a chip must not type a space");
+        cx.simulate_input("xyz");
+        assert_eq!(text(cx), "why?", "letters aren't text while a chip has focus");
+
+        // Back in the box, typing resumes; Enter there is a newline, not a click.
+        while !on(&window, cx, "composer-text") {
+            press(cx, "tab");
+        }
+        cx.simulate_input("!");
+        press(cx, "enter");
+        assert_eq!(text(cx), "why?!\n");
+
+        // Cancel by keyboard.
+        while !on(&window, cx, "cancel") {
+            press(cx, "tab");
+        }
+        press(cx, "enter");
+        cx.run_until_parked();
+        assert!(window.update(cx, |app, _, _| app.composer.is_none()).unwrap());
+        assert_eq!(at(&window, cx), "page");
+    }
+
+    /// Draw a frame, then the one a mid-frame scroll asks for. (A real window gets both from its
+    /// display link; the test platform only draws when told.)
+    fn settle(_window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext) {
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear());
+        }
+    }
+
+    /// The number in the last part of a path like `NamedInteger("file", 17)`.
+    fn index_of(path: &str) -> Option<usize> {
+        path.rsplit('/').next()?.rsplit_once(", ")?.1.trim_end_matches(')').parse().ok()
+    }
+
+    fn many_files() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        for i in 0..60 {
+            write(d, &format!("pkg/file{i:02}.txt"), "one\n");
+        }
+        git(d, &["add", "."]);
+        git(d, &["commit", "-qm", "base"]);
+        git(d, &["checkout", "-qb", "feat"]);
+        for i in 0..60 {
+            write(d, &format!("pkg/file{i:02}.txt"), "two\n");
+        }
+        git(d, &["commit", "-qam", "edit all"]);
+        tmp
+    }
+
+    /// Is sidebar row `ix` fully inside the sidebar's viewport? (GPUI records child bounds without
+    /// the scroll offset applied, so add it back to get where the row really is.)
+    fn sidebar_row_in_view(window: &gpui::WindowHandle<ReviewApp>, cx: &mut VisualTestContext, ix: usize) -> Result<(), String> {
+        window
+            .update(cx, |app, _, _| {
+                let (view, offset) = (app.sidebar_scroll.bounds(), app.sidebar_scroll.offset().y);
+                let row = app.sidebar_scroll.bounds_for_item(ix).ok_or("the focused row was never laid out")?;
+                let (top, bottom) = (row.top() + offset, row.bottom() + offset);
+                if top >= view.top() && bottom <= view.bottom() {
+                    Ok(())
+                } else {
+                    Err(format!("row {ix} spans {top:?}..{bottom:?}, outside the sidebar's {:?}..{:?}", view.top(), view.bottom()))
+                }
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn tabbing_keeps_the_focused_sidebar_row_in_view(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = many_files();
+        let review = Review::load(Repo::discover(tmp.path()).unwrap(), Some("main"), None, 3).unwrap();
+        let store = review.store().unwrap();
+        let window = cx.add_window(|window, cx| ReviewApp::new(review, store, Launch::default(), window, cx));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        settle(&window, cx);
+
+        // At every stop in the tree, the focused row is fully inside the sidebar, going down...
+        let mut rows_checked = 0;
+        for _ in 0..150 {
+            press(cx, "tab");
+            settle(&window, cx);
+            let here = at(&window, cx);
+            let (Some(ix), true) = (index_of(&here), on(&window, cx, "file") || on(&window, cx, "dir")) else { continue };
+            sidebar_row_in_view(&window, cx, ix).unwrap();
+            rows_checked += 1;
+        }
+        assert!(rows_checked > 50, "only {rows_checked} sidebar rows were checked");
+        assert!(window.update(cx, |app, _, _| app.sidebar_scroll.offset().y < gpui::px(-200.)).unwrap(), "the sidebar must have scrolled");
+
+        // ...and coming back up from the bottom.
+        window.update(cx, |app, window, _| window.focus(&app.focus)).unwrap();
+        for _ in 0..150 {
+            press(cx, "shift-tab");
+            settle(&window, cx);
+            let (Some(ix), true) = (index_of(&at(&window, cx)), on(&window, cx, "file") || on(&window, cx, "dir")) else { continue };
+            sidebar_row_in_view(&window, cx, ix).unwrap_or_else(|e| panic!("going up: {e}"));
+        }
+    }
+
+    #[gpui::test]
+    fn tabbing_down_a_long_diff_scrolls_the_list(cx: &mut TestAppContext) {
+        let _turn = one_window_at_a_time();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let body = |edited: bool| {
+            (1..=2000)
+                .map(|i| if edited && i % 50 == 0 { format!("line {i} edited\n") } else { format!("line {i}\n") })
+                .collect::<String>()
+        };
+        git(d, &["init", "-q", "-b", "main"]);
+        write(d, "big.txt", &body(false));
+        git(d, &["add", "."]);
+        git(d, &["commit", "-qm", "base"]);
+        git(d, &["checkout", "-qb", "feat"]);
+        write(d, "big.txt", &body(true));
+        git(d, &["commit", "-qam", "edit often"]);
+        let review = Review::load(Repo::discover(d).unwrap(), Some("main"), None, 3).unwrap();
+        let store = review.store().unwrap();
+        let window = cx.add_window(|window, cx| ReviewApp::new(review, store, Launch::default(), window, cx));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        settle(&window, cx);
+
+        // Forty hunks, each with its own expand arrows. Only rows near the window exist at any
+        // moment, so reaching a deep arrow is only possible if the list follows focus.
+        let mut deepest = 0;
+        for _ in 0..260 {
+            press(cx, "tab");
+            settle(&window, cx);
+            if on(&window, cx, "expand") {
+                // (file * 4096 + hunk) * 2 + direction
+                deepest = deepest.max(index_of(&at(&window, cx)).unwrap() / 2);
+            }
+        }
+        assert!(deepest >= 25, "Tab only got as far as hunk {deepest}; the diff list isn't following focus");
+        let deep = window.update(cx, |app, _, _| app.list.logical_scroll_top().item_ix).unwrap();
+        assert!(deep > 100);
+
+        // And back up again with Shift-Tab: the list follows in reverse.
+        for _ in 0..200 {
+            press(cx, "shift-tab");
+            settle(&window, cx);
+        }
+        let up = window.update(cx, |app, _, _| app.list.logical_scroll_top().item_ix).unwrap();
+        assert!(up < deep, "Shift-Tab left the list at row {up} (was {deep}); it isn't following focus back");
     }
 }

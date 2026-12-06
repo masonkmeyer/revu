@@ -23,6 +23,11 @@ This also works before the first commit. The same default applies to `revu diff`
 and other CLI commands, so comments and tours refer to the same review.
 Use `--base main` for committed branch changes, or `--pr` for a pull request.
 `--head WORKTREE --base main` includes pending changes in a branch comparison.
+While the viewer shows pending changes it follows the files: edit, stage, or commit
+and the diff updates about a quarter-second after things go quiet. Your scroll
+position, revealed context, and line selection stay put for files that didn't change,
+and an update never lands under a comment you're writing; it waits until you finish.
+Git-ignored paths (`target/`, `node_modules/`) are ignored by the watcher too.
 The same command provides the agent-facing subcommands below.
 
 ## Tell your agent about it
@@ -111,9 +116,10 @@ known agent (Claude, Codex, Copilot, Cursor, Aider, …) or a `[bot]` identity.
 
 Pending reviews use an isolated temporary Git index and immutable local snapshot
 objects, so syntax, comments, and tours see the same file contents. This does not
-stage files, create a branch commit, or modify the working tree. Reopen the viewer
-to capture later edits. Pending review comments and tours are stored separately
-from committed branch reviews.
+stage files, create a branch commit, or modify the working tree. The open viewer
+watches the working tree and takes a fresh snapshot a moment after files change
+(see below); CLI commands snapshot once per invocation. Pending review comments and
+tours are stored separately from committed branch reviews.
 
 `.git/revu/comments/<branch>.json` — inside `.git`, so it never shows in `git status` and can't be
 committed by accident. Each comment stores the anchored text, so if the branch moves the comment is
@@ -173,9 +179,15 @@ revu [/path/to/repo] [--base main] [--head my-branch] [--split] [--theme dracula
   the row/chunk bookkeeping is `Hunk::split_rows` in core. old-side comments attach to the left cell, new-side to the right. Toggling
   keeps you at the same spot in the diff.
 - **Comments**: click a line (shift-click extends), then *Comment* or press `c`. Type, `⌘↵` sends, `esc`
-  cancels, `tab` cycles the type (confusion / question / concern / note). Threads show inline with the
+  cancels, `⌘[` / `⌘]` cycle the type (confusion / question / concern / note). Threads show inline with the
   agent's replies and which commit wrote the code. Stored exactly where the CLI reads them, and the
   window re-reads the file every 2s, so an agent's `revu comment reply` appears live.
+
+- **Keyboard focus**: `tab` / `shift-tab` walk every control (header, file tree, commit chips, expand arrows,
+  thread buttons, dialogs), `↵` or `space` presses the focused one, and a ring shows where focus is. Scrolled
+  areas (the diff, file tree, commit strip, tour, settings) follow focus, including paging through a long diff.
+  Dialogs and the comment box trap focus until they close, then hand it back. In the ⌘K palette `tab` steps
+  through the results. Diff lines aren't tab stops: select them with the mouse.
 
 Not done yet: more languages (Markdown, C/C++, Java, Ruby…), horizontal scrolling for long lines (they're clipped, which bites in split view), a real text field (the composer handles
 typing, backspace, paste and newlines, but has no cursor movement or selection), and keyboard navigation.
@@ -204,7 +216,7 @@ source. HTML is inert, remote images are not fetched, and link destinations disp
 as text.
 
 In **Settings → Tour prompt**, click the prompt to edit or paste a replacement.
-Enter adds a line, ⌘backspace clears, and Escape finishes editing. Changes save
+Enter adds a line, ⌘backspace clears, and Escape (or Tab) finishes editing. Changes save
 immediately to the same settings file the CLI reads. **Reset prompt** restores the
 built-in instructions. `revu tour prompt` also works outside a Git repository.
 

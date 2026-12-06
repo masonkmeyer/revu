@@ -356,3 +356,26 @@ fn pending_review_works_before_the_first_commit_and_when_clean() {
     assert!(clean.files.is_empty());
     assert_eq!(clean.range.head_sha, clean.range.base_sha);
 }
+
+#[test]
+fn pending_review_refreshes_only_when_the_files_change() {
+    let f = fixture();
+    let (repo, dir) = (f.repo.clone(), f.repo.root().to_path_buf());
+    let review = Review::load(repo.clone(), Some("HEAD"), Some("WORKTREE"), 3).unwrap();
+    assert!(review.files.is_empty());
+    // Nothing moved: not even a redundant diff gets loaded.
+    assert!(Review::refreshed(&repo, &review.range, 3).unwrap().is_none());
+
+    write(&dir, "lib.rs", "a\nhuman_line\nB\nc\nagent_line\nedited\n");
+    let second = Review::refreshed(&repo, &review.range, 3).unwrap().expect("edit should refresh");
+    assert_eq!(second.files.iter().map(|f| f.path()).collect::<Vec<_>>(), ["lib.rs"]);
+    assert_ne!(second.range.head_sha, review.range.head_sha);
+    assert_eq!(second.range.merge_base, review.range.merge_base);
+    assert!(Review::refreshed(&repo, &second.range, 3).unwrap().is_none());
+
+    // Reverting lands back on HEAD's own tree, so the diff empties out again.
+    write(&dir, "lib.rs", "a\nhuman_line\nB\nc\nagent_line\n");
+    let third = Review::refreshed(&repo, &second.range, 3).unwrap().expect("revert should refresh");
+    assert!(third.files.is_empty());
+    assert_eq!(third.range, review.range);
+}

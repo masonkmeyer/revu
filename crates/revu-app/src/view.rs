@@ -1,6 +1,7 @@
 //! Drawing: rows of the diff list plus the chrome around it.
 
 use crate::app::{Composer, EXPAND_STEP, Layout, ReviewApp, Row, Sel, Shared, ViewMode};
+use crate::focus::{self, Scope, Scroller, field, tab};
 use crate::funnel;
 use crate::palette::{self, Tag};
 use crate::theme::{self, FONT_PX, LINE_H, MONO};
@@ -75,36 +76,48 @@ fn pill(label: impl Into<SharedString>, color: Hsla) -> Div {
         .child(label.into())
 }
 
-fn button(id: impl Into<gpui::ElementId>, label: &str, color: Hsla) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(9.))
-        .py(px(3.))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(color.opacity(0.5))
-        .text_color(color)
-        .text_size(px(11.5))
-        .cursor_pointer()
-        .hover(move |s| s.bg(color.opacity(0.14)))
-        .child(label.to_string())
+/// A bordered button the keyboard can reach: Tab focuses it, Enter or Space click it.
+fn button(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    color: Hsla,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> focus::Tab {
+    let label = label.to_string();
+    tab(id, move |d| {
+        d.px(px(9.))
+            .py(px(3.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(color.opacity(0.5))
+            .text_color(color)
+            .text_size(px(11.5))
+            .cursor_pointer()
+            .hover(move |s| s.bg(color.opacity(0.14)))
+            .child(label)
+            .on_click(on_click)
+    })
 }
 
 pub fn render_row(ix: usize, shared: &Shared, sel: Option<&Sel>, composer: Option<&Composer>, app: &WeakEntity<ReviewApp>) -> AnyElement {
+    // The composer owns the keyboard while it's open; every other row is part of the page.
+    // Either way, Tab landing on a control in the list scrolls the list to it.
+    let scope = if matches!(shared.rows[ix], Row::Composer) { Scope::Modal } else { Scope::Page };
+    let _region = focus::region(scope, Scroller::List);
     match &shared.rows[ix] {
-        Row::File(fi) => file_header(ix, shared, *fi, app),
-        Row::Hunk(fi, hi) => hunk_header(ix, shared, *fi, *hi, app),
-        Row::Tail(fi) => tail_bar(ix, shared, *fi, app),
+        Row::File(fi) => file_header(shared, *fi, app),
+        Row::Hunk(fi, hi) => hunk_header(shared, *fi, *hi, app),
+        Row::Tail(fi) => tail_bar(shared, *fi, app),
         Row::Line(fi, hi, li) => line_row(ix, shared, *fi, *hi, *li, sel, app),
         Row::Split(fi, hi, sr) => split_row(ix, shared, (*fi, *hi), *sr, sel, app),
-        Row::Thread(ci) => thread_card(ix, shared, *ci, app),
-        Row::SelectBar => select_bar(ix, sel, app),
-        Row::Composer => composer_card(ix, composer, app),
+        Row::Thread(ci) => thread_card(shared, *ci, app),
+        Row::SelectBar => select_bar(sel, app),
+        Row::Composer => composer_card(composer, app),
         Row::Empty => div().px(px(16.)).py(px(10.)).text_color(theme::dim()).child("Binary file not shown").into_any_element(),
     }
 }
 
-fn file_header(ix: usize, shared: &Shared, fi: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
+fn file_header(shared: &Shared, fi: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
     let f = &shared.files[fi];
     let info = shared.info[fi];
     // Clicking the header flips between the changes alone and the whole file.
@@ -129,48 +142,47 @@ fn file_header(ix: usize, shared: &Shared, fi: usize, app: &WeakEntity<ReviewApp
         revu_core::FileStatus::Deleted => "D",
         revu_core::FileStatus::Renamed => "R",
     };
-    div()
-        .pt(px(14.))
-        .w_full()
-        .child(
-            div()
-                .id(("file-head", ix))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .h(px(36.))
-                .px(px(14.))
-                .bg(theme::panel())
-                .border_y_1()
-                .border_color(theme::border())
-                .when(toggle.is_some(), |d| {
-                    d.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(move |_ev: &ClickEvent, _w, cx| {
-                        app.update(cx, |this, cx| this.toggle_full(fi, cx)).ok();
-                    })
+    let (additions, deletions) = (f.additions(), f.deletions());
+    let (dir, name, status) = (dir.to_string(), name.to_string(), f.status);
+    let head = move |d: Stateful<Div>| {
+        d.flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(36.))
+            .px(px(14.))
+            .bg(theme::panel())
+            .border_y_1()
+            .border_color(theme::border())
+            .when(toggle.is_some(), |d| {
+                d.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(move |_ev: &ClickEvent, _w, cx| {
+                    app.update(cx, |this, cx| this.toggle_full(fi, cx)).ok();
                 })
-                .child(pill(letter, theme::file_status_color(f.status)))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(4.))
-                        .child(div().text_color(theme::dim()).child(if dir.is_empty() { String::new() } else { format!("{dir}/") }))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name.to_string())),
-                )
-                .child(div().text_color(theme::add_fg()).text_size(px(12.)).child(format!("+{}", f.additions())))
-                .child(div().text_color(theme::rem_fg()).text_size(px(12.)).child(format!("−{}", f.deletions())))
-                .when(info.ignored, |d| d.child(pill("ignored", theme::dim())))
-                .when(open > 0, |d| d.child(pill(format!("{open} open"), theme::kind_color(Kind::Confusion))))
-                .when_some(toggle, |d, label| {
-                    d.child(div().flex_1()).child(div().text_size(px(11.)).text_color(theme::dim()).child(label))
-                }),
-        )
-        .into_any_element()
+            })
+            .child(pill(letter, theme::file_status_color(status)))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(div().text_color(theme::dim()).child(if dir.is_empty() { String::new() } else { format!("{dir}/") }))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(name)),
+            )
+            .child(div().text_color(theme::add_fg()).text_size(px(12.)).child(format!("+{additions}")))
+            .child(div().text_color(theme::rem_fg()).text_size(px(12.)).child(format!("−{deletions}")))
+            .when(info.ignored, |d| d.child(pill("ignored", theme::dim())))
+            .when(open > 0, |d| d.child(pill(format!("{open} open"), theme::kind_color(Kind::Confusion))))
+            .when_some(toggle, |d, label| {
+                d.child(div().flex_1()).child(div().text_size(px(11.)).text_color(theme::dim()).child(label))
+            })
+    };
+    // A header with nothing to toggle is just a label, not something to Tab to.
+    let head = if toggle.is_some() { tab(("file-head", fi), head).into_any_element() } else { head(div().id(("file-head", fi))).into_any_element() };
+    div().pt(px(14.)).w_full().child(head).into_any_element()
 }
 
 /// Room for the expand arrows at the left of a gap bar, so the text beside them lines up.
 const ARROW_SLOT: f32 = 50.;
 
-fn hunk_header(ix: usize, shared: &Shared, fi: usize, hi: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
+fn hunk_header(shared: &Shared, fi: usize, hi: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
     let f = &shared.files[fi];
     let h = &f.hunks[hi];
     // The unchanged lines between the previous hunk (or the top of the file) and this one.
@@ -186,7 +198,7 @@ fn hunk_header(ix: usize, shared: &Shared, fi: usize, hi: usize, app: &WeakEntit
         .font_family(MONO)
         .text_size(px(11.))
         .text_color(theme::faint())
-        .child(div().w(px(ARROW_SLOT)).flex_none().child(expand_arrows(ix, fi, hi, hidden, hi == 0, false, app)))
+        .child(div().w(px(ARROW_SLOT)).flex_none().child(expand_arrows(fi, hi, hidden, hi == 0, false, app)))
         .child(format!("@@ −{} +{}", h.old_start, h.new_start))
         .when(!h.section.is_empty(), |d| d.child(div().text_color(theme::dim()).child(h.section.clone())))
         .when(hidden > 0, |d| d.child(div().flex_1()).child(format!("{hidden} hidden")))
@@ -194,7 +206,7 @@ fn hunk_header(ix: usize, shared: &Shared, fi: usize, hi: usize, app: &WeakEntit
 }
 
 /// After a file's last hunk: whatever the diff never reached, down to the end of the file.
-fn tail_bar(ix: usize, shared: &Shared, fi: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
+fn tail_bar(shared: &Shared, fi: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
     let f = &shared.files[fi];
     let gap = f.hunks.len();
     let hidden = f.hidden(gap, shared.info[fi].total);
@@ -209,14 +221,14 @@ fn tail_bar(ix: usize, shared: &Shared, fi: usize, app: &WeakEntity<ReviewApp>) 
         .font_family(MONO)
         .text_size(px(11.))
         .text_color(theme::faint())
-        .child(div().w(px(ARROW_SLOT)).flex_none().child(expand_arrows(ix, fi, gap, hidden, false, true, app)))
+        .child(div().w(px(ARROW_SLOT)).flex_none().child(expand_arrows(fi, gap, hidden, false, true, app)))
         .child(format!("{hidden} more {}", if hidden == 1 { "line" } else { "lines" }))
         .into_any_element()
 }
 
 /// The ↑ / ↓ buttons of a gap bar. A gap bigger than one step offers a step in each
 /// direction that has a hunk to grow; a small one is revealed whole by a single click.
-fn expand_arrows(ix: usize, fi: usize, gap: usize, hidden: u32, first: bool, last: bool, app: &WeakEntity<ReviewApp>) -> Div {
+fn expand_arrows(fi: usize, gap: usize, hidden: u32, first: bool, last: bool, app: &WeakEntity<ReviewApp>) -> Div {
     let lines = |n: u32| if n == 1 { "line".to_string() } else { "lines".to_string() };
     let actions: Vec<(&str, Grow, u32, String)> = if hidden == 0 {
         Vec::new()
@@ -241,27 +253,27 @@ fn expand_arrows(ix: usize, fi: usize, gap: usize, hidden: u32, first: bool, las
     };
     div().flex().gap(px(2.)).children(actions.into_iter().enumerate().map(|(k, (glyph, dir, n, hint))| {
         let (hover_app, click_app) = (app.clone(), app.clone());
-        div()
-            .id(("expand", ix * 2 + k))
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(22.))
-            .h(px(18.))
-            .rounded(px(4.))
-            .cursor_pointer()
-            .text_color(theme::dim())
-            .hover(|s| s.bg(theme::raised()).text_color(theme::accent()))
-            .on_hover(move |hovered, _w, cx| {
-                if *hovered {
-                    let hint = hint.clone();
-                    hover_app.update(cx, |this, cx| this.set_hover(Some(hint), cx)).ok();
-                }
-            })
-            .on_click(move |_ev: &ClickEvent, _w, cx| {
-                click_app.update(cx, |this, cx| this.expand(fi, gap, dir, n, cx)).ok();
-            })
-            .child(glyph)
+        tab(("expand", (fi * 4096 + gap) * 2 + k), move |d| {
+            d.flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.))
+                .h(px(18.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_color(theme::dim())
+                .hover(|s| s.bg(theme::raised()).text_color(theme::accent()))
+                .on_hover(move |hovered, _w, cx| {
+                    if *hovered {
+                        let hint = hint.clone();
+                        hover_app.update(cx, |this, cx| this.set_hover(Some(hint), cx)).ok();
+                    }
+                })
+                .on_click(move |_ev: &ClickEvent, _w, cx| {
+                    click_app.update(cx, |this, cx| this.expand(fi, gap, dir, n, cx)).ok();
+                })
+                .child(glyph)
+        })
     }))
 }
 
@@ -472,7 +484,7 @@ fn num_cell(n: Option<u32>, selected: bool) -> Div {
         .child(n.map_or(String::new(), |n| n.to_string()))
 }
 
-fn thread_card(ix: usize, shared: &Shared, ci: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
+fn thread_card(shared: &Shared, ci: usize, app: &WeakEntity<ReviewApp>) -> AnyElement {
     let ac = &shared.comments[ci];
     let c = &ac.comment;
     let resolved = c.status == Status::Resolved;
@@ -512,20 +524,20 @@ fn thread_card(ix: usize, shared: &Shared, ci: usize, app: &WeakEntity<ReviewApp
                 .child(div().text_color(theme::dim()).text_size(px(11.5)).child(ago(c.created_at)))
                 .when_some(location_tag, |d, (t, col)| d.child(pill(t, col)))
                 .child(div().flex_1())
-                .child(
-                    button(("resolve", ix), if c.remote_url.is_some() { if resolved { "Reopen locally" } else { "Resolve locally" } } else if resolved { "Reopen" } else { "Resolve" }, theme::dim()).on_click(
-                        move |_ev: &ClickEvent, _w, cx| {
-                            let id = id.clone();
-                            app.update(cx, |this, cx| this.toggle_resolved(&id, cx)).ok();
-                        },
-                    ),
-                ),
+                .child(button(
+                    ("resolve", ci),
+                    if c.remote_url.is_some() { if resolved { "Reopen locally" } else { "Resolve locally" } } else if resolved { "Reopen" } else { "Resolve" },
+                    theme::dim(),
+                    move |_ev: &ClickEvent, _w, cx| {
+                        let id = id.clone();
+                        app.update(cx, |this, cx| this.toggle_resolved(&id, cx)).ok();
+                    },
+                )),
         )
         .child(div().text_color(theme::text()).child(c.body.clone()))
         .children(c.remote_url.as_ref().map(|url| {
             let url = url.clone();
-            button(("github-comment", ix), "View on GitHub ↗", theme::accent())
-                .on_click(move |_ev: &ClickEvent, _w, cx| cx.open_url(&url))
+            button(("github-comment", ci), "View on GitHub ↗", theme::accent(), move |_ev: &ClickEvent, _w, cx| cx.open_url(&url))
         }))
         .children(c.replies.iter().map(|r| {
             div()
@@ -595,7 +607,7 @@ fn thread_card(ix: usize, shared: &Shared, ci: usize, app: &WeakEntity<ReviewApp
     div().w_full().pl(px(72.)).pr(px(20.)).py(px(8.)).bg(theme::bg()).child(card).into_any_element()
 }
 
-fn select_bar(ix: usize, sel: Option<&Sel>, app: &WeakEntity<ReviewApp>) -> AnyElement {
+fn select_bar(sel: Option<&Sel>, app: &WeakEntity<ReviewApp>) -> AnyElement {
     let Some(sel) = sel else { return div().into_any_element() };
     let (s, e) = sel.range();
     let label = if s == e { format!("line {s}") } else { format!("lines {s}–{e}") };
@@ -608,16 +620,14 @@ fn select_bar(ix: usize, sel: Option<&Sel>, app: &WeakEntity<ReviewApp>) -> AnyE
         .items_center()
         .gap(px(10.))
         .bg(theme::bg())
-        .child(button(("comment", ix), &format!("Comment on {label}"), theme::accent()).on_click(
-            move |_ev: &ClickEvent, _w, cx| {
-                app.update(cx, |this, cx| this.start_composer(cx)).ok();
-            },
-        ))
+        .child(button("comment", &format!("Comment on {label}"), theme::accent(), move |_ev: &ClickEvent, _w, cx| {
+            app.update(cx, |this, cx| this.start_composer(cx)).ok();
+        }))
         .child(div().text_size(px(11.)).text_color(theme::faint()).child("or press c  ·  shift-click extends"))
         .into_any_element()
 }
 
-fn composer_card(ix: usize, composer: Option<&Composer>, app: &WeakEntity<ReviewApp>) -> AnyElement {
+fn composer_card(composer: Option<&Composer>, app: &WeakEntity<ReviewApp>) -> AnyElement {
     let Some(c) = composer else { return div().into_any_element() };
     let (s, e) = c.sel.range();
     let label = if s == e { format!("line {s}") } else { format!("lines {s}–{e}") };
@@ -627,19 +637,19 @@ fn composer_card(ix: usize, composer: Option<&Composer>, app: &WeakEntity<Review
         let on = k == c.kind;
         let col = theme::kind_color(k);
         let app = app.clone();
-        div()
-            .id(("kind", ix * 8 + i))
-            .px(px(8.))
-            .py(px(3.))
-            .rounded(px(5.))
-            .cursor_pointer()
-            .text_size(px(11.5))
-            .when(on, |d| d.bg(col.opacity(0.2)).text_color(col).border_1().border_color(col.opacity(0.6)))
-            .when(!on, |d| d.text_color(theme::dim()).border_1().border_color(theme::border()))
-            .child(format!("{k:?}"))
-            .on_click(move |_ev: &ClickEvent, _w, cx| {
-                app.update(cx, |this, cx| this.set_kind(k, cx)).ok();
-            })
+        tab(("kind", i), move |d| {
+            d.px(px(8.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .when(on, |d| d.bg(col.opacity(0.2)).text_color(col).border_1().border_color(col.opacity(0.6)))
+                .when(!on, |d| d.text_color(theme::dim()).border_1().border_color(theme::border()))
+                .child(format!("{k:?}"))
+                .on_click(move |_ev: &ClickEvent, _w, cx| {
+                    app.update(cx, |this, cx| this.set_kind(k, cx)).ok();
+                })
+        })
     });
 
     let body: AnyElement = if c.text.is_empty() {
@@ -671,24 +681,27 @@ fn composer_card(ix: usize, composer: Option<&Composer>, app: &WeakEntity<Review
                         .gap(px(6.))
                         .child(div().text_color(theme::dim()).text_size(px(11.5)).child(format!("New comment on {label}")))
                         .child(div().flex_1())
-                        .when(c.github_available, |d| d.child(button(("destination", ix), if c.github { "GitHub ▾" } else { "Local ▾" }, theme::accent())
-                            .on_click(move |_ev: &ClickEvent, _w, cx| {
+                        .when(c.github_available, |d| d.child(button("destination", if c.github { "GitHub ▾" } else { "Local ▾" }, theme::accent(),
+                            move |_ev: &ClickEvent, _w, cx| {
                                 destination_app.update(cx, |this, cx| this.toggle_comment_destination(cx)).ok();
                             })))
                         .children(kinds),
                 )
-                .child(div().min_h(px(64.)).p(px(8.)).rounded(px(5.)).bg(theme::bg()).child(body))
+                // The comment text. Typing lands here whenever this (or nothing in particular) has focus.
+                .child(field("composer-text", &c.focus, |d| {
+                    d.min_h(px(64.)).p(px(8.)).rounded(px(5.)).bg(theme::bg()).border_1().border_color(theme::bg()).child(body)
+                }))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().text_size(px(11.)).text_color(theme::faint()).child("⌘↵ send  ·  esc cancel  ·  tab changes type"))
+                        .child(div().text_size(px(11.)).text_color(theme::faint()).child("⌘↵ send  ·  esc cancel  ·  tab moves  ·  ⌘[ ⌘] changes type"))
                         .child(div().flex_1())
-                        .child(button(("cancel", ix), "Cancel", theme::dim()).on_click(move |_ev: &ClickEvent, _w, cx| {
+                        .child(button("cancel", "Cancel", theme::dim(), move |_ev: &ClickEvent, _w, cx| {
                             cancel_app.update(cx, |this, cx| this.cancel_composer(cx)).ok();
                         }))
-                        .child(button(("send", ix), if c.sending { "Posting…" } else if c.github { "Post to GitHub" } else { "Comment locally" }, theme::accent()).on_click(move |_ev: &ClickEvent, _w, cx| {
+                        .child(button("send", if c.sending { "Posting…" } else if c.github { "Post to GitHub" } else { "Comment locally" }, theme::accent(), move |_ev: &ClickEvent, _w, cx| {
                             send_app.update(cx, |this, cx| this.submit_composer(cx)).ok();
                         })),
                 ),
@@ -697,14 +710,17 @@ fn composer_card(ix: usize, composer: Option<&Composer>, app: &WeakEntity<Review
 }
 
 impl Render for ReviewApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_focus(window, cx);
         let diff = self.diff_list(cx);
         div()
             .id("root")
             .relative()
             .key_context("Review")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| this.on_key(ev, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            // Reaching for the mouse ends keyboard navigation, and with it the focus ring.
+            .capture_any_mouse_down(cx.listener(|this, _ev, _w, cx| this.pointer_used(cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -724,7 +740,7 @@ impl Render for ReviewApp {
             )
             .child(self.status_bar())
             .children(self.palette_overlay(cx))
-            .children(self.settings_overlay(cx))
+            .children(self.settings_overlay(window, cx))
             .children(self.pr_overlay(cx))
     }
 }
@@ -732,21 +748,22 @@ impl Render for ReviewApp {
 impl ReviewApp {
     fn pr_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let input = self.pr_input.as_ref()?;
+        let _region = focus::region(Scope::Modal, Scroller::Fixed);
         Some(div().absolute().inset_0().flex().items_center().justify_center().bg(theme::bg().opacity(0.9))
             .child(div().w(px(560.)).p(px(24.)).rounded(px(10.)).bg(theme::panel()).border_1().border_color(theme::border())
                 .flex().flex_col().gap(px(16.))
                 .child(div().text_size(px(20.)).child("Open GitHub pull request"))
                 .child(div().text_color(theme::dim()).child("Paste a PR URL, or enter a number for this repository. Uses gh auth login."))
-                .child(div().p(px(12.)).bg(theme::bg()).font_family(MONO)
-                    .child(if input.text.is_empty() { "https://github.com/owner/repo/pull/123 ▏".into() } else { format!("{}▏", input.text) }))
+                .child(field("pr-field", &self.pr_field, |d| d.p(px(12.)).bg(theme::bg()).font_family(MONO).border_1().border_color(theme::bg())
+                    .child(if input.text.is_empty() { "https://github.com/owner/repo/pull/123 ▏".into() } else { format!("{}▏", input.text) })))
                 .children(self.error.as_ref().map(|e| div().text_color(theme::rem_fg()).child(e.clone())))
                 .child(div().flex().gap(px(12.))
-                    .child(button("pr-diff", if input.loading { "Loading…" } else { "Open diff ↵" }, theme::accent())
-                        .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.start_pr(false, cx))))
-                    .child(button("pr-tour", "Open tour ⇧↵", theme::accent())
-                        .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.start_pr(true, cx))))
-                    .child(button("pr-cancel", "Cancel", theme::dim())
-                        .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
+                    .child(button("pr-diff", if input.loading { "Loading…" } else { "Open diff ↵" }, theme::accent(),
+                        cx.listener(|this, _ev: &ClickEvent, _w, cx| this.start_pr(false, cx))))
+                    .child(button("pr-tour", "Open tour ⇧↵", theme::accent(),
+                        cx.listener(|this, _ev: &ClickEvent, _w, cx| this.start_pr(true, cx))))
+                    .child(button("pr-cancel", "Cancel", theme::dim(),
+                        cx.listener(|this, _ev: &ClickEvent, _w, cx| {
                             if !this.pr_input.as_ref().is_some_and(|i| i.loading) { this.pr_input = None; cx.notify(); }
                         }))))))
     }
@@ -776,9 +793,12 @@ impl ReviewApp {
             .when(self.tour_stale, |d| d.child(div().p(px(12.)).text_color(theme::rem_fg())
                 .child("Tour and review commits differ. Reopen the viewer after branch changes; ask your agent to regenerate older tours. Code jumps are disabled.")))
             .child(div().px(px(16.)).pb(px(12.)).flex().items_center().gap(px(8.))
-                .child(button("tour-prev", "←", theme::accent()).on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(page.saturating_sub(1), cx))))
+                .child(button("tour-prev", "←", theme::accent(), cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(page.saturating_sub(1), cx))))
                 .child(div().flex_1().child(if page == 0 { format!("Overview · {} stops", tour.stops.len()) } else { format!("Stop {page} of {}", tour.stops.len()) }))
-                .child(button("tour-next", "→", theme::accent()).on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(page + 1, cx)))))
+                .child(button("tour-next", "→", theme::accent(), cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(page + 1, cx)))));
+        // The stop list scrolls; Tab landing on a stop below the fold brings it up.
+        let _region = focus::region(Scope::Page, Scroller::Handle(self.tour_scroll.clone()));
+        panel = panel
             .child(div().id("tour-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.tour_scroll)
                 .p(px(16.)).flex().flex_col().gap(px(16.))
                 .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).child(title.clone()))
@@ -786,8 +806,8 @@ impl ReviewApp {
                     .child(format!("{}:{}-{} ({:?})", s.path, s.start_line, s.end_line, s.side))))
                 .children(self.tour_content.get(page).map(|m| m.render()))
                 .children((page == 0).then(|| div().flex().flex_col().gap(px(8.)).children(tour.stops.iter().enumerate().map(|(i, s)| {
-                    button(("tour-stop", i), &format!("{}. {}", i + 1, s.title), theme::accent())
-                        .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(i + 1, cx)))
+                    button(("tour-stop", i), &format!("{}. {}", i + 1, s.title), theme::accent(),
+                        cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.tour_goto(i + 1, cx)))
                 })))));
         Some(panel)
     }
@@ -825,12 +845,11 @@ impl ReviewApp {
             .when(open > 0, |d| d.child(pill(format!("{open} open comments"), theme::kind_color(Kind::Confusion))))
             .children(self.ignored_pill(cx))
             .child(div().flex_1())
-            .child(button("open-pr", "Open PR", theme::accent())
-                .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.open_pr_input(cx))))
+            .child(button("open-pr", "Open PR", theme::accent(), cx.listener(|this, _ev: &ClickEvent, _w, cx| this.open_pr_input(cx))))
             .child(self.search_button(cx))
             .child(self.settings_button(cx))
-            .child(button("toggle-tour", if self.tour_open { "Close tour" } else { "Tour" }, theme::accent())
-                .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_tour(cx))))
+            .child(button("toggle-tour", if self.tour_open { "Close tour" } else { "Tour" }, theme::accent(),
+                cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_tour(cx))))
             .child(self.theme_toggle(cx))
             .child(self.layout_toggle(cx))
             .when_some(
@@ -840,7 +859,7 @@ impl ReviewApp {
                 },
                 |d, label| {
                     d.child(div().text_color(theme::dim()).text_size(px(12.)).child(format!("viewing {label}"))).child(
-                        button("back", "← All changes", theme::accent()).on_click(cx.listener(
+                        button("back", "← All changes", theme::accent(), cx.listener(
                             |this, _ev: &ClickEvent, _w, cx| this.set_mode(ViewMode::Branch, cx),
                         )),
                     )
@@ -860,43 +879,51 @@ impl ReviewApp {
             .child(b)
     }
 
-    fn segment(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-        div()
-            .id(id)
-            .px(px(10.))
-            .py(px(3.))
-            .text_size(px(11.5))
-            .cursor_pointer()
-            .when(on, |d| d.bg(theme::accent().opacity(0.18)).text_color(theme::accent()))
-            .when(!on, |d| d.text_color(theme::dim()).hover(|s| s.text_color(theme::text())))
-            .child(label)
+    fn segment(id: &'static str, label: &'static str, on: bool, on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static) -> focus::Tab {
+        tab(id, move |d| {
+            d.px(px(10.))
+                .py(px(3.))
+                .text_size(px(11.5))
+                .cursor_pointer()
+                .when(on, |d| d.bg(theme::accent().opacity(0.18)).text_color(theme::accent()))
+                .when(!on, |d| d.text_color(theme::dim()).hover(|s| s.text_color(theme::text())))
+                .child(label)
+                .on_click(on_click)
+        })
     }
 
     fn layout_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pick = |id, label, which: Layout, cx: &mut Context<Self>| {
-            Self::segment(id, label, self.layout == which)
-                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_layout(which, cx)))
+            Self::segment(id, label, self.layout == which, cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_layout(which, cx)))
         };
         Self::segmented(pick("layout-unified", "Unified", Layout::Unified, cx), pick("layout-split", "Split", Layout::Split, cx))
     }
 
     fn theme_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pick = |id, label, which: theme::Mode, cx: &mut Context<Self>| {
-            Self::segment(id, label, theme::mode() == which)
-                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_theme(which, cx)))
+            Self::segment(id, label, theme::mode() == which, cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_theme(which, cx)))
         };
         Self::segmented(pick("theme-light", "Light", theme::Mode::Light, cx), pick("theme-dark", "Dark", theme::Mode::Dark, cx))
     }
 
     /// One chip per branch commit, colored to match its gutter bars.
     fn commit_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let chips = self.commit_lines.iter().enumerate().map(|(i, (c, n))| {
+        // The strip scrolls sideways; Tab landing on a chip off the edge slides it into view.
+        let _region = focus::region(Scope::Page, Scroller::Handle(self.strip_scroll.clone()));
+        let chips: Vec<_> = self.commit_lines.iter().enumerate().map(|(i, (c, n))| {
             let col = self.colors.get(&c.sha).copied().unwrap_or(theme::dim());
             let active = self.mode == ViewMode::Commit(c.sha.clone());
             let sha = c.sha.clone();
             let agent = matches!(c.origin, Origin::Agent { .. });
-            div()
-                .id(("chip", i))
+            let click = cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
+                let mode = if this.mode == ViewMode::Commit(sha.clone()) {
+                    ViewMode::Branch
+                } else {
+                    ViewMode::Commit(sha.clone())
+                };
+                this.set_mode(mode, cx);
+            });
+            tab(("chip", i), move |d| d
                 .flex_none()
                 .w(px(210.))
                 .flex()
@@ -908,14 +935,7 @@ impl ReviewApp {
                 .border_color(if active { col.opacity(0.9) } else { theme::border() })
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::raised().blend(theme::hover_wash())))
-                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
-                    let mode = if this.mode == ViewMode::Commit(sha.clone()) {
-                        ViewMode::Branch
-                    } else {
-                        ViewMode::Commit(sha.clone())
-                    };
-                    this.set_mode(mode, cx);
-                }))
+                .on_click(click)
                 .child(div().h(px(3.)).w_full().bg(col))
                 .child(
                     div()
@@ -941,8 +961,8 @@ impl ReviewApp {
                                 .child(div().text_size(px(11.)).text_color(theme::dim()).child(format!("+{n}"))),
                         )
                         .child(div().truncate().text_size(px(12.)).child(c.summary.clone())),
-                )
-        });
+                ))
+        }).collect();
         div()
             .flex()
             .items_center()
@@ -960,6 +980,7 @@ impl ReviewApp {
                     .flex_1()
                     .min_w_0()
                     .overflow_x_scroll()
+                    .track_scroll(&self.strip_scroll)
                     .children(chips),
             )
     }
@@ -968,49 +989,54 @@ impl ReviewApp {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use revu_core::tree::{self, TreeRow};
         let paths: Vec<&str> = self.files.iter().map(|f| f.path()).collect();
-        let rows = tree::flatten(&paths, &self.collapsed).into_iter().enumerate().map(|(ix, row)| match row {
+        // The rows scroll; the header above them doesn't. Build the rows first, under their own region.
+        let region = focus::region(Scope::Page, Scroller::Handle(self.sidebar_scroll.clone()));
+        let rows: Vec<_> = tree::flatten(&paths, &self.collapsed).into_iter().enumerate().map(|(ix, row)| match row {
             TreeRow::Dir { path, name, depth, files, expanded } => {
                 let open = self.comments_under(&path);
                 let toggle_path = path.clone();
-                div()
-                    .id(("dir", ix))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(26.))
-                    .pl(px(10. + depth as f32 * 14.))
-                    .pr(px(10.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::raised()))
-                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.toggle_dir(&toggle_path, cx)))
-                    .child(div().w(px(12.)).flex_none().font_family(MONO).text_size(px(12.)).text_color(theme::dim()).child(if expanded { "\u{25be}" } else { "\u{25b8}" }))
-                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).text_color(theme::dim()).child(name))
-                    // Folded directories say how much they're hiding.
-                    .when(!expanded, |d| d.child(div().text_size(px(11.)).text_color(theme::faint()).child(files.to_string())))
-                    .when(open > 0, |d| d.child(pill(open.to_string(), theme::kind_color(Kind::Confusion))))
+                let click = cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.toggle_dir(&toggle_path, cx));
+                tab(("dir", ix), move |d| {
+                    d.flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .pl(px(10. + depth as f32 * 14.))
+                        .pr(px(10.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::raised()))
+                        .on_click(click)
+                        .child(div().w(px(12.)).flex_none().font_family(MONO).text_size(px(12.)).text_color(theme::dim()).child(if expanded { "\u{25be}" } else { "\u{25b8}" }))
+                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).text_color(theme::dim()).child(name))
+                        // Folded directories say how much they're hiding.
+                        .when(!expanded, |d| d.child(div().text_size(px(11.)).text_color(theme::faint()).child(files.to_string())))
+                        .when(open > 0, |d| d.child(pill(open.to_string(), theme::kind_color(Kind::Confusion))))
+                })
             }
             TreeRow::File { index, name, depth } => {
                 let f = &self.files[index];
                 let open = self.comments_in(f.path());
                 let ignored = self.shared.info.get(index).is_some_and(|i| i.ignored);
-                div()
-                    .id(("file", ix))
-                    .when(ignored, |d| d.opacity(0.55))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(26.))
-                    // +18 (chevron 12 + gap 6) lines file names up under their directory's *name*.
-                    .pl(px(10. + depth as f32 * 14. + 18.))
-                    .pr(px(10.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::raised()))
-                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.scroll_to_file(index, cx)))
-                    .child(div().size(px(7.)).flex_none().rounded_full().bg(theme::file_status_color(f.status)))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).child(name))
-                    .when(open > 0, |d| d.child(pill(open.to_string(), theme::kind_color(Kind::Confusion))))
+                let click = cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.scroll_to_file(index, cx));
+                tab(("file", ix), move |d| {
+                    d.when(ignored, |d| d.opacity(0.55))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        // +18 (chevron 12 + gap 6) lines file names up under their directory's *name*.
+                        .pl(px(10. + depth as f32 * 14. + 18.))
+                        .pr(px(10.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::raised()))
+                        .on_click(click)
+                        .child(div().size(px(7.)).flex_none().rounded_full().bg(theme::file_status_color(f.status)))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).child(name))
+                        .when(open > 0, |d| d.child(pill(open.to_string(), theme::kind_color(Kind::Confusion))))
+                })
             }
-        });
+        }).collect();
+        drop(region);
 
         let all_open = self.collapsed.is_empty();
         div()
@@ -1031,18 +1057,16 @@ impl ReviewApp {
                     .border_b_1()
                     .border_color(theme::border())
                     .child(div().flex_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme::faint()).child(format!("CHANGED FILES  \u{b7}  {}", self.files.len())))
-                    .child(
-                        div()
-                            .id("fold-all")
-                            .text_size(px(11.))
+                    .child(tab("fold-all", |d| {
+                        d.text_size(px(11.))
                             .text_color(theme::dim())
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme::accent()))
                             .child(if all_open { "Collapse all" } else { "Expand all" })
-                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_all_collapsed(all_open, cx))),
-                    ),
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_all_collapsed(all_open, cx)))
+                    })),
             )
-            .child(div().id("sidebar").flex_1().min_h_0().py(px(6.)).overflow_y_scroll().children(rows))
+            .child(div().id("sidebar").flex_1().min_h_0().py(px(6.)).overflow_y_scroll().track_scroll(&self.sidebar_scroll).children(rows))
     }
 
     /// "3 ignored hidden" (or "showing 3 ignored"): says what the ignore patterns are doing
@@ -1061,10 +1085,8 @@ impl ReviewApp {
         } else {
             (format!("{n} ignored hidden"), theme::dim())
         };
-        Some(
-            div()
-                .id("ignored-pill")
-                .px(px(8.))
+        Some(tab("ignored-pill", |d| {
+            d.px(px(8.))
                 .py(px(2.))
                 .rounded(px(5.))
                 .border_1()
@@ -1074,28 +1096,28 @@ impl ReviewApp {
                 .cursor_pointer()
                 .hover(move |s| s.bg(color.opacity(0.12)))
                 .child(label)
-                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_show_ignored(!showing, cx))),
-        )
+                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_show_ignored(!showing, cx)))
+        }))
     }
 
     fn settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("open-settings")
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(10.))
-            .py(px(3.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme::border())
-            .text_size(px(11.5))
-            .text_color(theme::dim())
-            .cursor_pointer()
-            .hover(|s| s.text_color(theme::text()).border_color(theme::faint()))
-            .child("Settings")
-            .child(kbd("\u{2318},"))
-            .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_settings(cx)))
+        tab("open-settings", |d| {
+            d.flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme::border())
+                .text_size(px(11.5))
+                .text_color(theme::dim())
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme::text()).border_color(theme::faint()))
+                .child("Settings")
+                .child(kbd("\u{2318},"))
+                .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_settings(cx)))
+        })
     }
 
     /// A tiny code sample in a theme's own colors: enough to judge it before picking it.
@@ -1120,9 +1142,12 @@ impl ReviewApp {
     }
 
     /// The settings screen: a sheet over the diff, like the palette. Everything on it saves as you change it.
-    fn settings_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn settings_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ui = self.settings_ui.as_ref()?;
         let s = &self.settings;
+        // The sheet owns the keyboard, and its body scrolls: Tab to a control below the fold reveals it.
+        let _region = focus::region(Scope::Modal, Scroller::Handle(ui.scroll.clone()));
+        let editing_prompt = self.prompt_field.is_focused(window);
 
         let heading = |title: &'static str, hint: &'static str| {
             div()
@@ -1153,51 +1178,54 @@ impl ReviewApp {
                 ),
                 Some(p) => (p.name(), div().flex_1().min_w_0().flex().child(Self::theme_preview(p.palette().swatch()))),
             };
-            div()
-                .id(("theme-card", i))
-                .w(px(152.))
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap(px(7.))
-                .p(px(6.))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(if selected { theme::accent() } else { theme::border() })
-                .when(selected, |d| d.bg(theme::accent().opacity(0.08)))
-                .cursor_pointer()
-                .hover(|d| d.border_color(theme::dim()))
-                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.choose_theme(choice, cx)))
-                .child(div().flex().rounded(px(6.)).overflow_hidden().border_1().border_color(theme::border()).child(preview))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(2.))
-                        .text_size(px(12.))
-                        .child(div().flex_1().child(name))
-                        .when(selected, |d| d.child(div().size(px(7.)).rounded_full().bg(theme::accent()))),
-                )
+            let click = cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.choose_theme(choice, cx));
+            tab(("theme-card", i), move |d| {
+                d.w(px(152.))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .p(px(6.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(if selected { theme::accent() } else { theme::border() })
+                    .when(selected, |d| d.bg(theme::accent().opacity(0.08)))
+                    .cursor_pointer()
+                    .hover(|d| d.border_color(theme::dim()))
+                    .on_click(click)
+                    .child(div().flex().rounded(px(6.)).overflow_hidden().border_1().border_color(theme::border()).child(preview))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(2.))
+                            .text_size(px(12.))
+                            .child(div().flex_1().child(name))
+                            .when(selected, |d| d.child(div().size(px(7.)).rounded_full().bg(theme::accent()))),
+                    )
+            })
         });
         let cards: Vec<_> = cards.collect();
 
         // ── ignored files
         let on = s.show_ignored;
-        let switch = div()
-            .id("show-ignored-switch")
-            .w(px(36.))
-            .h(px(20.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .px(px(2.))
-            .rounded_full()
-            .cursor_pointer()
-            .bg(if on { theme::accent() } else { theme::border() })
-            .when(on, |d| d.justify_end())
-            .child(div().size(px(16.)).rounded_full().bg(gpui::hsla(0., 0., 1., 1.)))
-            .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_show_ignored(!on, cx)));
+        let switch = tab("show-ignored-switch", |d| {
+            d.w(px(36.))
+                .h(px(20.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .px(px(2.))
+                .rounded_full()
+                .cursor_pointer()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .bg(if on { theme::accent() } else { theme::border() })
+                .when(on, |d| d.justify_end())
+                .child(div().size(px(14.)).rounded_full().bg(gpui::hsla(0., 0., 1., 1.)))
+                .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.set_show_ignored(!on, cx)))
+        });
 
         let patterns = s.ignore.iter().enumerate().map(|(i, pattern)| {
             let n = self.matches_of(pattern);
@@ -1221,10 +1249,8 @@ impl ReviewApp {
                             n => format!("{n} files here"),
                         }),
                 )
-                .child(
-                    div()
-                        .id(("pattern-remove", i))
-                        .flex()
+                .child(tab(("pattern-remove", i), |d| {
+                    d.flex()
                         .items_center()
                         .justify_center()
                         .size(px(20.))
@@ -1233,24 +1259,18 @@ impl ReviewApp {
                         .text_color(theme::dim())
                         .hover(|d| d.bg(theme::rem_fg().opacity(0.16)).text_color(theme::rem_fg()))
                         .child("\u{d7}")
-                        .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.remove_ignore(i, cx))),
-                )
+                        .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.remove_ignore(i, cx)))
+                }))
         });
         let patterns: Vec<_> = patterns.collect();
 
         let draft_empty = ui.draft.trim().is_empty();
         let input = div()
-            .id("ignore-pattern-input")
-            .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
-                if let Some(ui) = &mut this.settings_ui { ui.editing_prompt = false; }
-                cx.notify();
-            }))
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
+            .child(field("ignore-pattern-input", &self.draft_field, |d| {
+                d.flex_1()
                     .h(px(32.))
                     .px(px(10.))
                     .flex()
@@ -1258,19 +1278,17 @@ impl ReviewApp {
                     .rounded(px(6.))
                     .bg(theme::bg())
                     .border_1()
-                    .border_color(theme::accent().opacity(0.6))
+                    .border_color(theme::border())
                     .font_family(MONO)
                     .text_size(px(12.5))
                     .child(if ui.draft.is_empty() {
                         div().text_color(theme::faint()).child("Add a pattern:  *.snap   dist/   docs/generated/**")
                     } else {
                         div().child(format!("{}\u{258f}", ui.draft))
-                    }),
-            )
-            .child(
-                button("add-pattern", "Add", if draft_empty { theme::faint() } else { theme::accent() })
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.submit_ignore_draft(cx))),
-            );
+                    })
+            }))
+            .child(button("add-pattern", "Add", if draft_empty { theme::faint() } else { theme::accent() },
+                cx.listener(|this, _ev: &ClickEvent, _w, cx| this.submit_ignore_draft(cx))));
 
         let saved_to = match &self.settings_path_label() {
             Some(path) => format!("Saved automatically to {path}"),
@@ -1289,17 +1307,14 @@ impl ReviewApp {
             .p(px(22.))
             .child(div().flex().flex_col().gap(px(10.))
                 .child(heading("TOUR PROMPT", "Your agent reads this with `revu tour prompt`. Click to edit; changes save automatically."))
-                .child(div().id("tour-prompt-input").p(px(10.)).rounded(px(6.)).bg(theme::bg()).border_1()
+                // Focus is what "editing" means: click it or Tab to it and type; esc or Tab moves on.
+                .child(field("tour-prompt-input", &self.prompt_field, |d| d.p(px(10.)).rounded(px(6.)).bg(theme::bg()).border_1()
                     .h(px(180.)).overflow_y_scroll()
-                    .border_color(if ui.editing_prompt { theme::accent() } else { theme::border() })
+                    .border_color(theme::border())
                     .font_family(MONO).text_size(px(11.)).cursor_text()
-                    .child(format!("{}{}", s.tour_prompt, if ui.editing_prompt { "▏" } else { "" }))
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
-                        if let Some(ui) = &mut this.settings_ui { ui.editing_prompt = true; }
-                        cx.notify();
-                    })))
-                .child(div().text_size(px(11.)).text_color(theme::dim()).child("⌘V paste · ⌘backspace clear · esc finish editing"))
-                .child(button("reset-tour-prompt", "Reset prompt", theme::dim()).on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
+                    .child(format!("{}{}", s.tour_prompt, if editing_prompt { "▏" } else { "" }))))
+                .child(div().text_size(px(11.)).text_color(theme::dim()).child("⌘V paste · ⌘backspace clear · esc or tab to finish editing"))
+                .child(button("reset-tour-prompt", "Reset prompt", theme::dim(), cx.listener(|this, _ev: &ClickEvent, _w, cx| {
                     this.reset_tour_prompt(cx);
                 }))))
             .child(
@@ -1368,8 +1383,8 @@ impl ReviewApp {
                                 .child("Like .gitignore: `*.lock` matches at any depth, `dist/` a whole directory, `docs/gen/*.md` is from the repo root."),
                         )
                         .child(
-                            button("reset-ignore", "Reset list", theme::dim())
-                                .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.reset_ignore(cx))),
+                            button("reset-ignore", "Reset list", theme::dim(),
+                                cx.listener(|this, _ev: &ClickEvent, _w, cx| this.reset_ignore(cx))),
                         ),
                     ),
             );
@@ -1436,23 +1451,23 @@ impl ReviewApp {
     }
 
     fn search_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("open-palette")
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(10.))
-            .py(px(3.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme::border())
-            .text_size(px(11.5))
-            .text_color(theme::dim())
-            .cursor_pointer()
-            .hover(|s| s.text_color(theme::text()).border_color(theme::faint()))
-            .child("Search\u{2026}")
-            .child(kbd("\u{2318}K"))
-            .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_palette(cx)))
+        tab("open-palette", |d| {
+            d.flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme::border())
+                .text_size(px(11.5))
+                .text_color(theme::dim())
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme::text()).border_color(theme::faint()))
+                .child("Search\u{2026}")
+                .child(kbd("\u{2318}K"))
+                .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_palette(cx)))
+        })
     }
 
     /// The ⌘K palette: dimmed backdrop, search box, grouped results.
@@ -1554,6 +1569,8 @@ impl ReviewApp {
         }
 
         let input = div()
+            .id("palette-input")
+            .track_focus(&self.palette_field)
             .flex()
             .items_center()
             .gap(px(10.))

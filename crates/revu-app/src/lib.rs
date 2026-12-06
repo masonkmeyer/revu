@@ -1,4 +1,5 @@
 mod app;
+mod focus;
 mod funnel;
 mod icon;
 mod palette;
@@ -39,7 +40,7 @@ pub fn run(options: Options) -> Result<()> {
     // A bad or missing settings file never stops the app: it starts on defaults and says why.
     let settings_path = Settings::default_path();
     let (settings, settings_warning) = settings_path.as_deref().map_or((Settings::default(), None), Settings::load);
-    let launch = app::Launch { settings, settings_path, settings_warning, layout, theme: theme_override, tour };
+    let launch = app::Launch { settings, settings_path, settings_warning, layout, theme: theme_override, tour, watch: true };
 
     Application::new().run(move |cx: &mut App| {
         icon::install();

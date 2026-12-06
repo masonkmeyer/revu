@@ -15,6 +15,7 @@ pub mod sourcecontrol;
 pub mod syntax;
 pub mod tree;
 pub mod tour;
+pub mod watch;
 
 pub use comments::{Author, Comment, Kind, Location, Side, Status, Store};
 pub use diff::{DiffLine, FileDiff, FileStatus, Funnel, Grow, Hunk, LineKind, SplitRow};
@@ -25,3 +26,4 @@ pub use settings::{LayoutPref, Settings};
 pub use sourcecontrol::{PullRequest, SourceControl};
 pub use syntax::{Span as SyntaxSpan, Token};
 pub use tour::{Tour, TourStop};
+pub use watch::WorkTreeWatcher;

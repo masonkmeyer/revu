@@ -52,9 +52,26 @@ pub struct AgentComment {
 impl Review {
     pub fn load(repo: Repo, base: Option<&str>, head: Option<&str>, context: u32) -> Result<Self> {
         let range = repo.resolve_range(base, head)?;
+        Self::from_range(repo, range, context)
+    }
+
+    fn from_range(repo: Repo, range: Range, context: u32) -> Result<Self> {
         let files = diff::load(&repo, &range, context)?;
         let provenance = if range.head_ref == "WORKTREE" { Provenance::default() } else { Provenance::load(&repo, &range)? };
         Ok(Self { repo, range, files, provenance, source: None })
+    }
+
+    /// The review of `old` as of now: resolve the same two refs again and, if either has moved
+    /// (a pending-changes snapshot moves whenever a file does), load the new diff.
+    ///
+    /// `None` means nothing changed. That is cheap to find out, because a snapshot's id depends
+    /// only on the files it holds, so callers can ask as often as events arrive.
+    pub fn refreshed(repo: &Repo, old: &Range, context: u32) -> Result<Option<Self>> {
+        let range = repo.resolve_range(Some(&old.base_ref), Some(&old.head_ref))?;
+        if range == *old {
+            return Ok(None);
+        }
+        Self::from_range(repo.clone(), range, context).map(Some)
     }
 
     pub fn load_source(repo: Repo, base: Option<&str>, head: Option<&str>, pr: Option<&str>, context: u32) -> Result<Self> {
