@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # actions/checkout assumes SHA-1 object ids; this repo uses SHA-256.
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace
+
+  # Every commit to main is published: a GitHub release with macOS binaries,
+  # then the Homebrew tap formula is bumped to point at it.
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # actions/checkout assumes SHA-1 object ids; this repo uses SHA-256.
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Stamp version
+        id: version
+        run: |
+          base="$(sed -n 's/^version = "\([0-9]*\.[0-9]*\)\.[0-9]*"/\1/p' Cargo.toml | head -1)"
+          version="${base}.${{ github.run_number }}"
+          sed -i '' "s/^version = \".*\"/version = \"${version}\"/" Cargo.toml
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # Both targets build in one job: two macOS jobs doubled the chance of
+      # waiting on (or never getting) a scarce arm64 runner.
+      - name: Build and package
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target "$target" -p revu-cli
+            name="revu-${{ steps.version.outputs.version }}-${target}"
+            mkdir "$name"
+            cp "target/${target}/release/revu" LICENSE README.md "$name/"
+            tar czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: revu-dist
+          path: revu-*.tar.gz*
+
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # actions/checkout assumes SHA-1 object ids; this repo uses SHA-256.
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: revu-*
+          merge-multiple: true
+
+      - name: Create release
+        id: release
+        run: |
+          arm="$(ls revu-*-aarch64-apple-darwin.tar.gz)"
+          version="${arm#revu-}"; version="${version%-aarch64-apple-darwin.tar.gz}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          gh release create "v${version}" revu-*.tar.gz* \
+            --target "${{ github.sha }}" \
+            --title "revu ${version}" \
+            --generate-notes
+
+      - name: Update Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping tap update"
+            exit 0
+          fi
+          version="${{ steps.release.outputs.version }}"
+          arm_sha="$(cut -d' ' -f1 revu-${version}-aarch64-apple-darwin.tar.gz.sha256)"
+          x86_sha="$(cut -d' ' -f1 revu-${version}-x86_64-apple-darwin.tar.gz.sha256)"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${{ github.repository_owner }}/homebrew-revu.git" tap
+          mkdir -p tap/Formula
+          sed -e "s/@VERSION@/${version}/g" \
+              -e "s/@ARM_SHA@/${arm_sha}/g" \
+              -e "s/@X86_SHA@/${x86_sha}/g" \
+              -e "s#@REPO@#${{ github.repository }}#g" \
+              packaging/revu.rb.in > tap/Formula/revu.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/revu.rb
+          git commit -m "revu ${version}"
+          git push origin HEAD

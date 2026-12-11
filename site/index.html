@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>revu: review what the agent wrote</title>
+<meta name="description" content="A native Git diff viewer and CLI for reviewing branches, especially ones an AI agent wrote, and telling the agent what confused you.">
+<link rel="icon" href="revu.png">
+<style>
+  :root {
+    --bg: #fbfaf8; --fg: #1c1b1a; --muted: #6a665f; --line: #e4e0d8;
+    --card: #ffffff; --accent: #2f6fed; --code-bg: #f2efe9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151413; --fg: #ece9e3; --muted: #9b968c; --line: #2c2a27;
+      --card: #1c1b19; --accent: #7ba6ff; --code-bg: #211f1d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 0 16px 64px; }
+  header { padding: 56px 0 24px; }
+  header img { width: 72px; height: 72px; border-radius: 16px; }
+  h1 { font-size: 2.4rem; line-height: 1.15; margin: 16px 0 8px; letter-spacing: -0.02em; }
+  h2 { font-size: 1.3rem; margin: 48px 0 12px; }
+  p.lead { font-size: 1.2rem; color: var(--muted); margin: 0; }
+  a { color: var(--accent); }
+  pre, code { font: 0.9em ui-monospace, SFMono-Regular, Menlo, monospace; }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 14px 16px; overflow-x: auto; margin: 12px 0;
+  }
+  :not(pre) > code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .card strong { display: block; margin-bottom: 4px; }
+  .card span { color: var(--muted); font-size: 0.95rem; }
+  .links { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 20px; }
+  footer { border-top: 1px solid var(--line); margin-top: 56px; padding-top: 16px; color: var(--muted); font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="revu.png" alt="">
+    <h1>revu</h1>
+    <p class="lead">Review a branch, especially one an agent wrote, and tell the agent what confused you.</p>
+    <div class="links">
+      <a href="https://github.com/masonkmeyer/revu">GitHub</a>
+      <a href="https://github.com/masonkmeyer/revu/releases/latest">Latest release</a>
+      <a href="https://github.com/masonkmeyer/revu#readme">Documentation</a>
+    </div>
+  </header>
+
+  <h2>Install</h2>
+  <pre>brew install masonkmeyer/revu/revu</pre>
+  <p>Then run <code>revu</code> inside any Git repository. It opens a native viewer on your pending changes. Use <code>--base main</code> to review a whole branch.</p>
+
+  <h2>What it does</h2>
+  <div class="grid">
+    <div class="card"><strong>Native diff viewer</strong><span>A fast GPUI app with word-level highlights, syntax colors, search, themes and keyboard navigation.</span></div>
+    <div class="card"><strong>Anchored comments</strong><span>Mark code as confusing, a concern, or a question. Comments follow the code if it moves.</span></div>
+    <div class="card"><strong>Line provenance</strong><span>See which commit wrote a line, and whether it was a human or an agent.</span></div>
+    <div class="card"><strong>Agent hand-off</strong><span>Agents read and answer your comments with <code>revu comments --json</code> and <code>revu comment reply</code>.</span></div>
+    <div class="card"><strong>Change tours</strong><span>Agents can author a guided walkthrough of a change for you to step through.</span></div>
+    <div class="card"><strong>Local by default</strong><span>State lives inside <code>.git</code>, so nothing shows up in <code>git status</code>.</span></div>
+  </div>
+
+  <h2>Tell your agent about it</h2>
+  <p>Paste this into <code>AGENTS.md</code> or <code>CLAUDE.md</code>:</p>
+<pre>## Review comments
+Before finishing work on a branch, run `revu comments --json`.
+Each open comment is something the human found confusing or concerning.
+Fix the code, or answer with:
+  revu comment reply &lt;id&gt; --agent &lt;your-name&gt; -m "…"
+Don't resolve comments yourself: the human resolves them.</pre>
+
+  <h2>Build from source</h2>
+<pre>git clone https://github.com/masonkmeyer/revu
+cd revu
+./install.sh</pre>
+  <p>macOS with full Xcode is required to build the viewer.</p>
+
+  <footer>MIT licensed. Copyright © 2026 Mason Meyer.</footer>
+</main>
+</body>
+</html>
