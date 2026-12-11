@@ -16,6 +16,9 @@ Three layers, one shared core:
 brew install masonkmeyer/revu/revu   # macOS, prebuilt binary
 ```
 
+Newer Homebrew versions ask you to trust third-party taps first: run `brew trust masonkmeyer/revu`
+if it refuses to load the formula.
+
 Or build from source:
 
 ```sh
