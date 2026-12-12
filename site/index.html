@@ -5,87 +5,180 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>revu: review what the agent wrote</title>
 <meta name="description" content="A native Git diff viewer and CLI for reviewing branches, especially ones an AI agent wrote, and telling the agent what confused you.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0e1016">
+<meta property="og:title" content="revu: review what the agent wrote">
+<meta property="og:description" content="Mark the code that confused you. Your agent reads it, answers, and fixes it.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://masonkmeyer.github.io/revu/">
+<meta property="og:image" content="https://masonkmeyer.github.io/revu/img/hero.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="revu.png">
-<style>
-  :root {
-    --bg: #fbfaf8; --fg: #1c1b1a; --muted: #6a665f; --line: #e4e0d8;
-    --card: #ffffff; --accent: #2f6fed; --code-bg: #f2efe9;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #151413; --fg: #ece9e3; --muted: #9b968c; --line: #2c2a27;
-      --card: #1c1b19; --accent: #7ba6ff; --code-bg: #211f1d;
-    }
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--fg);
-    font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-  }
-  main { max-width: 760px; margin: 0 auto; padding: 0 16px 64px; }
-  header { padding: 56px 0 24px; }
-  header img { width: 72px; height: 72px; border-radius: 16px; }
-  h1 { font-size: 2.4rem; line-height: 1.15; margin: 16px 0 8px; letter-spacing: -0.02em; }
-  h2 { font-size: 1.3rem; margin: 48px 0 12px; }
-  p.lead { font-size: 1.2rem; color: var(--muted); margin: 0; }
-  a { color: var(--accent); }
-  pre, code { font: 0.9em ui-monospace, SFMono-Regular, Menlo, monospace; }
-  pre {
-    background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px;
-    padding: 14px 16px; overflow-x: auto; margin: 12px 0;
-  }
-  :not(pre) > code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
-  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
-  .card strong { display: block; margin-bottom: 4px; }
-  .card span { color: var(--muted); font-size: 0.95rem; }
-  .links { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 20px; }
-  footer { border-top: 1px solid var(--line); margin-top: 56px; padding-top: 16px; color: var(--muted); font-size: 0.9rem; }
-</style>
+<link rel="preload" href="fonts/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
 </head>
 <body>
-<main>
-  <header>
-    <img src="revu.png" alt="">
-    <h1>revu</h1>
-    <p class="lead">Review a branch, especially one an agent wrote, and tell the agent what confused you.</p>
-    <div class="links">
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <nav class="top" aria-label="Main">
+    <a class="brand" href="./"><img src="revu.png" alt="">revu</a>
+    <div class="navlinks">
+      <a href="start/">Quick start</a>
+      <a href="https://github.com/masonkmeyer/revu#readme">Docs</a>
+      <a href="https://github.com/masonkmeyer/revu/releases/latest">Releases</a>
       <a href="https://github.com/masonkmeyer/revu">GitHub</a>
-      <a href="https://github.com/masonkmeyer/revu/releases/latest">Latest release</a>
-      <a href="https://github.com/masonkmeyer/revu#readme">Documentation</a>
     </div>
+  </nav>
+
+  <main id="main">
+  <header class="hero">
+    <h1 class="diffhead">
+      <span class="diffline rem" aria-hidden="true"><span class="gut">−</span><span><mark>Skim</mark> what the agent wrote.</span></span>
+      <span class="diffline add"><span class="gut" aria-hidden="true">+</span><span><mark>Review</mark> what the agent wrote.</span></span>
+    </h1>
+    <p class="lead">A native Git diff viewer and CLI. Mark the code that confused you, and your agent reads the comment, answers it, or fixes the code.</p>
+    <div class="cta">
+      <div class="install">
+        <code><span class="prompt">$</span><span id="brew">brew install masonkmeyer/revu/revu</span></code>
+        <button class="copy" type="button" data-copy-from="brew">Copy</button>
+      </div>
+      <button class="copy ghost" type="button" data-copy-from="agent-setup">Copy a prompt for your agent</button>
+      <a class="textlink" href="start/">Quick start</a>
+    </div>
+    <p class="fine">macOS, prebuilt through Homebrew. MIT licensed.</p>
+
+    <figure class="stage">
+      <img class="swap" src="img/hero.png" width="1700" height="640"
+           alt="The revu viewer showing a new file, backoff.rs. A confusion comment on the jitter line asks whether it is really jitter, and the agent's reply is threaded beneath it, tagged with the commit that wrote the line.">
+      <div class="thread" role="img" aria-label="A confusion comment from Dana Park on line 13 of src/backoff.rs asks whether 0.37 is really jitter. Claude, the agent, replies that it was arbitrary and deterministic and that it will switch to a random factor.">
+        <div class="tfile">src/backoff.rs <span>+22 −0</span></div>
+        <div class="tcode"><i>13</i><u>+</u><code>let jitter = (exp as f64 * 0.37) as u64;</code></div>
+        <div class="tcard">
+          <div class="twho"><span class="ttag">Confusion</span><b>Dana Park</b><small>just now</small></div>
+          <p>Why 0.37? And this isn't random, so every client retries at the same instant. Is it really jitter?</p>
+          <div class="treply"><div class="twho"><b>Claude (agent)</b><small>just now</small></div>
+            <p>You're right. 0.37 was arbitrary and it's deterministic, so clients stay in lockstep. I'll switch to a random factor between 0.5 and 1.0 of the delay.</p></div>
+          <div class="tmeta">introduced by <code>11ffb56</code> Retry failed pushes with exponential backoff <span class="tchip">Claude</span></div>
+        </div>
+      </div>
+      <figcaption>A confusion comment on a line an agent wrote, with the agent's reply in the same thread. The demo repo and comments are synthetic.</figcaption>
+    </figure>
   </header>
 
-  <h2>Install</h2>
-  <pre>brew install masonkmeyer/revu/revu</pre>
-  <p>Then run <code>revu</code> inside any Git repository. It opens a native viewer on your pending changes. Use <code>--base main</code> to review a whole branch.</p>
+  <section id="loop">
+    <h2>Your comment is a message to the agent</h2>
+    <p class="intro">revu keeps review comments inside your repository, where the agent can read them with one command.</p>
 
-  <h2>What it does</h2>
-  <div class="grid">
-    <div class="card"><strong>Native diff viewer</strong><span>A fast GPUI app with word-level highlights, syntax colors, search, themes and keyboard navigation.</span></div>
-    <div class="card"><strong>Anchored comments</strong><span>Mark code as confusing, a concern, or a question. Comments follow the code if it moves.</span></div>
-    <div class="card"><strong>Line provenance</strong><span>See which commit wrote a line, and whether it was a human or an agent.</span></div>
-    <div class="card"><strong>Agent hand-off</strong><span>Agents read and answer your comments with <code>revu comments --json</code> and <code>revu comment reply</code>.</span></div>
-    <div class="card"><strong>Change tours</strong><span>Agents can author a guided walkthrough of a change for you to step through.</span></div>
-    <div class="card"><strong>Local by default</strong><span>State lives inside <code>.git</code>, so nothing shows up in <code>git status</code>.</span></div>
-  </div>
+    <div class="scene">
+      <div>
+        <h3>Mark what confused you</h3>
+        <p>Select lines in the viewer, or use the CLI, and tag the comment as a confusion, question, concern or note. It stays anchored to the code if the code moves.</p>
+      </div>
+      <div class="termwrap"><pre class="term" tabindex="0" aria-label="Terminal example: adding a comment"><span class="p">$ </span><span class="c">revu --base main comment add</span> src/backoff.rs:13 <span class="f">--kind</span> confusion \
+    <span class="f">-m</span> <span class="s">"Why 0.37? And this isn't random, so every client
+        retries at the same instant. Is it really jitter?"</span>
+c1</pre></div>
+    </div>
 
-  <h2>Tell your agent about it</h2>
-  <p>Paste this into <code>AGENTS.md</code> or <code>CLAUDE.md</code>:</p>
-<pre>## Review comments
+    <div class="scene">
+      <div>
+        <h3>The agent reads it</h3>
+        <p>Before finishing a branch, the agent runs <code>revu comments</code>. Each open comment arrives with the code it points at and the commit that wrote it. Add <code>--json</code> for the same thing as structured data.</p>
+      </div>
+      <div class="termwrap"><pre class="term" tabindex="0" aria-label="Terminal example: listing open comments"><span class="p">$ </span><span class="c">revu --base main comments</span>
+<span class="id">c1</span> [<span class="confusion">Confusion</span>] Open — src/backoff.rs:13
+  Dana Park (just now): Why 0.37? And this isn't random, so every client retries at the same instant. Is it really jitter?
+  introduced by 11ffb56 — Retry failed pushes with exponential backoff (<span class="agent">agent:Claude</span>)
+  <span class="d">|    10  impl Backoff {</span>
+  <span class="d">|    11      pub fn delay(&amp;self, attempt: u32) -&gt; Duration {</span>
+  <span class="d">|    12          let exp = self.base.as_millis() as u64 * 2u64.pow(attempt);</span>
+<span class="hit">  |&gt;   13          let jitter = (exp as f64 * 0.37) as u64;</span>
+  <span class="d">|    14          Duration::from_millis(exp + jitter)</span>
+  <span class="d">|    15      }</span>
+  <span class="d">|    16  }</span></pre></div>
+    </div>
+
+    <div class="scene">
+      <div>
+        <h3>It answers, and you resolve</h3>
+        <p>The agent fixes the code or replies in the thread, and the reply appears in the open viewer within a couple of seconds. A confusion usually means the code needs to be clearer, not just the explanation. Agents never resolve comments themselves. That stays with you.</p>
+      </div>
+      <div class="termwrap"><pre class="term" tabindex="0" aria-label="Terminal example: replying to and resolving a comment"><span class="p">$ </span><span class="c">revu --base main comment reply</span> c1 <span class="f">--agent</span> Claude \
+    <span class="f">-m</span> <span class="s">"You're right. 0.37 was arbitrary and it's deterministic,
+        so clients stay in lockstep. I'll switch to a random factor
+        between 0.5 and 1.0 of the delay."</span>
+
+<span class="p">$ </span><span class="c">revu --base main comment resolve</span> c1   <span class="d"># you, in the viewer or here</span></pre></div>
+    </div>
+  </section>
+
+  <section id="try">
+    <h2>Three things to try today</h2>
+    <p class="intro">Each takes a few minutes in a repo where your agent already works. The quick start has the exact keys and prompts.</p>
+    <ul class="rows">
+      <li><a href="start/#comments"><b>Ask about a line</b><span class="what">Get an answer from the agent that wrote it, with the exact code attached, instead of guessing what it meant.</span><span class="go" aria-hidden="true">→</span></a></li>
+      <li><a href="start/#tours"><b>Get a tour</b><span class="what">Have your agent explain its own change as a guided walkthrough pinned to the lines, with diagrams.</span><span class="go" aria-hidden="true">→</span></a></li>
+      <li><a href="start/#cli"><b>Give your agent the CLI</b><span class="what">Plain commands with <code>--json</code>, so any agent that can run a shell can read your comments and answer them.</span><span class="go" aria-hidden="true">→</span></a></li>
+    </ul>
+  </section>
+
+  <section id="provenance">
+    <h2>Know who wrote every line</h2>
+    <p class="intro">revu reads <code>Co-Authored-By</code> trailers and author identity to tell human commits from agent ones, then counts how many of those lines survive on the branch. Every comment carries the commit that introduced its lines, so a question about odd code goes straight to the commit that wrote it.</p>
+    <figure style="margin-top:40px">
+      <img src="img/ribbon.png" width="1700" height="1088" loading="lazy"
+           alt="The revu viewer in split layout. Removed lines sit on the left and added lines on the right, joined by a ribbon. A concern comment about a hardcoded timeout sits under the changed line, and the agent's commit is listed at the top.">
+      <figcaption>Split layout. A ribbon joins each removed block to where it landed, and the agent's commit is listed at the top.</figcaption>
+    </figure>
+    <div class="termwrap" style="margin-top:32px;max-width:44rem"><pre class="term" tabindex="0" aria-label="Terminal example: the branch log"><span class="p">$ </span><span class="c">revu --base main log</span>
+HEAD ← main  <span class="d">(merge-base 8b86af4)</span>
+
+11ffb56  <span class="agent">agent:Claude</span>     41 lines  Retry failed pushes with exponential backoff</pre></div>
+  </section>
+
+  <section id="viewer">
+    <h2>A diff viewer that stays out of the way</h2>
+    <p class="intro">A fast, native app built on GPUI.</p>
+    <dl class="facts">
+      <div><dt>Word-level highlights</dt><dd>See the exact words that changed inside a line, not just the line.</dd></div>
+      <div><dt>Search everything</dt><dd><kbd>⌘K</kbd> searches files, comments, commits and commands in one place. <kbd>⌘F</kbd> searches the diff itself, with a regex option.</dd></div>
+      <div><dt>Unified or split</dt><dd>Switch layouts at any time. Dark, Light, Dracula, Nord and two Solarized themes are built in, or it follows macOS.</dd></div>
+      <div><dt>Follows your files</dt><dd>Edit, stage or commit and the diff updates. Your scroll position and selection stay put, and an update never lands under a comment you are writing.</dd></div>
+      <div><dt>Mark files reviewed</dt><dd>Tick a file when you're done with it and it folds away. If the file changes again, it comes back unreviewed.</dd></div>
+      <div><dt>Local by default</dt><dd>Comments and state live inside <code>.git</code>, so nothing shows up in <code>git status</code>.</dd></div>
+    </dl>
+  </section>
+
+  <section id="start">
+    <h2>Try it on your next agent branch</h2>
+    <p class="intro">Install it, then run <code>revu</code> inside any Git repository to open the viewer on your pending changes. Use <code>--base main</code> to review a whole branch.</p>
+    <div class="cta">
+      <div class="install">
+        <code><span class="prompt">$</span><span id="brew2">brew install masonkmeyer/revu/revu</span></code>
+        <button class="copy" type="button" data-copy-from="brew2">Copy</button>
+      </div>
+      <button class="copy ghost" type="button" data-copy-from="agent-setup">Copy a prompt for your agent</button>
+      <a class="textlink" href="start/">Quick start</a>
+    </div>
+    <p class="fine">If Homebrew refuses to load the formula, run <code>brew trust masonkmeyer/revu</code>. Newer Homebrew versions ask you to trust third-party taps first.</p>
+  </section>
+  </main>
+
+  <footer>
+    <span>MIT licensed. Copyright © 2026 Mason Meyer.</span>
+    <span>Set in Bricolage Grotesque and Hanken Grotesk (SIL OFL). <a href="https://github.com/masonkmeyer/revu">Source</a></span>
+  </footer>
+</div>
+
+<pre id="agent-setup" hidden>Install revu with `brew install masonkmeyer/revu/revu`. Then add this to my AGENTS.md (or CLAUDE.md):
+
+## Review comments
 Before finishing work on a branch, run `revu comments --json`.
 Each open comment is something the human found confusing or concerning.
 Fix the code, or answer with:
   revu comment reply &lt;id&gt; --agent &lt;your-name&gt; -m "…"
 Don't resolve comments yourself: the human resolves them.</pre>
-
-  <h2>Build from source</h2>
-<pre>git clone https://github.com/masonkmeyer/revu
-cd revu
-./install.sh</pre>
-  <p>macOS with full Xcode is required to build the viewer.</p>
-
-  <footer>MIT licensed. Copyright © 2026 Mason Meyer.</footer>
-</main>
+<div class="sr" id="live" role="status" aria-live="polite"></div>
+<script src="site.js"></script>
 </body>
 </html>

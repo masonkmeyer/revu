@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quick start · revu</title>
+<meta name="description" content="Install revu and try it on your next agent branch: comments your agent answers, guided tours, and the commands it can run.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0e1016">
+<meta property="og:title" content="Quick start · revu">
+<meta property="og:description" content="Install revu and try it on your next agent branch.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://masonkmeyer.github.io/revu/start/">
+<meta property="og:image" content="https://masonkmeyer.github.io/revu/img/hero.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../revu.png">
+<link rel="preload" href="../fonts/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <nav class="top" aria-label="Main">
+    <a class="brand" href="../"><img src="../revu.png" alt="">revu</a>
+    <div class="navlinks">
+      <a href="./" aria-current="page">Quick start</a>
+      <a href="https://github.com/masonkmeyer/revu#readme">Docs</a>
+      <a href="https://github.com/masonkmeyer/revu/releases/latest">Releases</a>
+      <a href="https://github.com/masonkmeyer/revu">GitHub</a>
+    </div>
+  </nav>
+
+  <div class="docs">
+    <nav class="toc" aria-label="On this page">
+      <b>Get going</b>
+      <a href="#install">Install</a>
+      <a href="#open">Open a review</a>
+      <b>Things to try</b>
+      <a href="#comments">Ask about a line</a>
+      <a href="#tours">Get a tour</a>
+      <a href="#provenance">Trace a line</a>
+      <a href="#keys">Move fast</a>
+      <b>For your agent</b>
+      <a href="#cli">Give it the CLI</a>
+      <a href="#commands">All commands</a>
+      <b>Help</b>
+      <a href="#help">Troubleshooting</a>
+    </nav>
+
+    <main id="main">
+    <article>
+      <h1>Quick start</h1>
+      <p class="lead">Install revu, open it on a branch your agent wrote, and try the four things below. Each one takes a few minutes and works in your own repository.</p>
+
+      <section id="install">
+        <h2>Install</h2>
+        <div class="cta" style="margin-top:0">
+          <div class="install">
+            <code><span class="prompt">$</span><span id="brew">brew install masonkmeyer/revu/revu</span></code>
+            <button class="copy" type="button" data-copy-from="brew">Copy</button>
+          </div>
+        </div>
+        <p class="fine">macOS, prebuilt binary. If Homebrew refuses to load the formula, run <code>brew trust masonkmeyer/revu</code>. Newer Homebrew versions ask you to trust third-party taps first.</p>
+        <p>Prefer to build it? Clone the repository and run <code>./install.sh</code>. The viewer needs macOS with full Xcode.</p>
+        <p>Or skip the typing:</p>
+        <button class="copy ghost" type="button" data-copy-from="agent-setup" style="margin-bottom:6px">Copy a prompt for your agent</button>
+        <p class="fine" style="margin-top:8px">It asks your agent to install revu and add the review-comments instructions to your <code>AGENTS.md</code>. You can read it in the section for your agent below.</p>
+      </section>
+
+      <section id="open">
+        <h2>Open a review</h2>
+        <p>Run <code>revu</code> inside a Git repository. By default it shows your pending changes against <code>HEAD</code>: staged, unstaged and untracked files. To review a whole branch, compare it with <code>main</code>.</p>
+        <div class="termwrap"><pre class="term" tabindex="0" aria-label="Terminal example: opening a review"><span class="p">$ </span><span class="c">revu</span>                      <span class="d"># pending changes against HEAD</span>
+<span class="p">$ </span><span class="c">revu</span> <span class="f">--base</span> main          <span class="d"># everything on this branch</span>
+<span class="p">$ </span><span class="c">revu</span> <span class="f">--base</span> main <span class="f">--split</span>  <span class="d"># side by side</span>
+<span class="p">$ </span><span class="c">revu</span> /path/to/repo        <span class="d"># from anywhere</span></pre></div>
+        <p style="margin-top:18px">While you look at pending changes, the viewer follows your files. Edit, stage or commit and the diff updates after things go quiet.</p>
+        <div class="note"><b>Use the same <code>--base</code> everywhere.</b> Comments belong to the review you selected. If you add a comment with <code>--base main</code>, read and answer it with <code>--base main</code> too, or you'll be looking at a different review.</div>
+      </section>
+
+      <section id="comments">
+        <span class="win">Try 1 · Comments</span>
+        <h2>Ask about a line</h2>
+        <p>You're reading agent code and something doesn't make sense. Instead of guessing, ask. <strong>The question reaches your agent with the exact code attached,</strong> and its answer shows up next to the line, so you never have to restate the context.</p>
+        <ol>
+          <li>Click a line in the viewer (shift-click to extend), then press <kbd>c</kbd>.</li>
+          <li>Pick a kind: confusion, question, concern or note. <kbd>⌘[</kbd> and <kbd>⌘]</kbd> cycle through them.</li>
+          <li>Write it and press <kbd>⌘↵</kbd> to send. <kbd>esc</kbd> cancels.</li>
+        </ol>
+        <div class="say"><small>Then tell your agent</small>“Run <code>revu comments --json</code>. Fix what you can, and reply to the rest with <code>revu comment reply</code>. Don't resolve anything.”</div>
+        <p>The viewer re-reads comments every couple of seconds, so the reply appears without a refresh. A confusion usually means the code should be clearer, not just explained. When you're satisfied, press <strong>Resolve</strong>. Agents can't do that for you.</p>
+        <figure class="shotframe">
+          <img class="swap" src="../img/hero.png" width="1700" height="640" loading="lazy"
+               alt="A confusion comment on the jitter line in backoff.rs with the agent's reply threaded beneath it.">
+          <div class="thread" role="img" aria-label="A confusion comment from Dana Park on line 13 of src/backoff.rs asks whether 0.37 is really jitter. Claude, the agent, replies that it was arbitrary and deterministic and that it will switch to a random factor.">
+        <div class="tfile">src/backoff.rs <span>+22 −0</span></div>
+        <div class="tcode"><i>13</i><u>+</u><code>let jitter = (exp as f64 * 0.37) as u64;</code></div>
+        <div class="tcard">
+          <div class="twho"><span class="ttag">Confusion</span><b>Dana Park</b><small>just now</small></div>
+          <p>Why 0.37? And this isn't random, so every client retries at the same instant. Is it really jitter?</p>
+          <div class="treply"><div class="twho"><b>Claude (agent)</b><small>just now</small></div>
+            <p>You're right. 0.37 was arbitrary and it's deterministic, so clients stay in lockstep. I'll switch to a random factor between 0.5 and 1.0 of the delay.</p></div>
+          <div class="tmeta">introduced by <code>11ffb56</code> Retry failed pushes with exponential backoff <span class="tchip">Claude</span></div>
+        </div>
+      </div>
+          <figcaption>Synthetic demo repo. Comments stay anchored to their code, and are marked <code>moved</code> or <code>outdated</code> if the code changes.</figcaption>
+        </figure>
+      </section>
+
+      <section id="tours">
+        <span class="win">Try 2 · Tours</span>
+        <h2>Get a tour</h2>
+        <p>A diff is files in alphabetical order. A change makes sense in a different order. Ask your agent to explain its own work as a <strong>tour: a guided walkthrough pinned to the lines</strong>, with an overview, a diagram if it helps, and a stop for each part of the change. You read the story first and the code second.</p>
+        <div class="say"><small>Tell your agent</small>“Run <code>revu tour prompt</code>, follow its instructions, and import the result with <code>revu tour import tour.json</code>.”</div>
+        <p>Then open the viewer and switch to the <strong>Tour</strong> tab. The overview opens the diff, and each stop's explanation sits directly above the first line it covers. Scroll to follow along, or use Previous and Next.</p>
+        <p>Your agent does the writing, so revu needs no model credentials. For a different angle, add your own tours, such as a <code>security</code> tour about authentication, input handling and secrets:</p>
+        <div class="termwrap"><pre class="term" tabindex="0" aria-label="Terminal example: custom tours"><span class="p">$ </span><span class="c">revu tour list</span>                            <span class="d"># configured tours</span>
+<span class="p">$ </span><span class="c">revu tour prompt</span> <span class="f">--name</span> security         <span class="d"># that tour's instructions</span>
+<span class="p">$ </span><span class="c">revu tour import</span> <span class="f">--name</span> security tour.json</pre></div>
+        <p style="margin-top:18px">Create and edit tours in <strong>Settings → Tours</strong>. Tours are tied to the commits they were written for, so ask for a new one after the branch moves.</p>
+        <figure class="shotframe">
+          <img src="../img/tour.png" width="1700" height="1088" loading="lazy"
+               alt="The revu Tour tab. A four-stop outline is on the left. The overview on the right has a rendered flowchart, and the first stop's explanation sits above the code it covers.">
+          <figcaption>The Tour tab: an outline on the left, and each stop's text above the lines it explains. Fenced <code>mermaid</code> blocks render as diagrams.</figcaption>
+        </figure>
+      </section>
+
+      <section id="provenance">
+        <span class="win">Try 3 · Provenance</span>
+        <h2>Trace a line</h2>
+        <p>Before you ask <em>why is this here</em>, find out who wrote it. revu tells human commits from agent ones by their <code>Co-Authored-By</code> trailers and author identity, so you can see whether a line is the agent's idea or yours.</p>
+        <ul>
+          <li>Hover a line in the viewer. The status bar names the commit, who or what wrote it, and when.</li>
+          <li>The commit strip shows one chip per commit, with lines contributed. Click a chip to see just that commit's changes.</li>
+        </ul>
+        <div class="termwrap"><pre class="term" tabindex="0" aria-label="Terminal example: tracing a line"><span class="p">$ </span><span class="c">revu --base main log</span>                        <span class="d"># commits: human or agent, lines each</span>
+<span class="p">$ </span><span class="c">revu --base main why</span> src/lib.rs:42           <span class="d"># which commit last wrote this line</span>
+<span class="p">$ </span><span class="c">revu --base main history</span> src/lib.rs:10-20    <span class="d"># every commit that shaped it</span></pre></div>
+        <figure class="shotframe">
+          <img src="../img/ribbon.png" width="1700" height="1088" loading="lazy"
+               alt="Split layout in revu with a concern comment that names the agent commit that introduced the line.">
+          <figcaption>Every comment names the commit that introduced its lines.</figcaption>
+        </figure>
+      </section>
+
+      <section id="keys">
+        <span class="win">Try 4 · Speed</span>
+        <h2>Move fast through a big diff</h2>
+        <p>Agent branches can be large. A few keys turn reviewing into skimming only what matters:</p>
+        <div class="tablewrap"><table class="cmds">
+          <tr><th>Key</th><th>What it does</th></tr>
+          <tr><td><kbd>⌘K</kbd></td><td>Search files, comments, commits and commands. Prefix with <code>/</code> for files, <code>@</code> for comments (try <code>@confusion</code>), <code>#</code> for commits, <code>&gt;</code> for commands.</td></tr>
+          <tr><td><kbd>⌘F</kbd></td><td>Search inside the diff. <kbd>⌘R</kbd> switches to regular expressions.</td></tr>
+          <tr><td><kbd>j</kbd> <kbd>k</kbd></td><td>Move a cursor line by line. <kbd>⌘↵</kbd> comments on it.</td></tr>
+          <tr><td><kbd>⇧⌘↓</kbd> <kbd>⇧⌘↑</kbd></td><td>Jump to the next or previous change.</td></tr>
+          <tr><td><kbd>v</kbd></td><td>Mark the file at the top as reviewed. It folds away, and comes back unreviewed if the file changes.</td></tr>
+          <tr><td><kbd>s</kbd></td><td>Switch between unified and split layout.</td></tr>
+          <tr><td><kbd>t</kbd></td><td>Flip between light and dark.</td></tr>
+        </table></div>
+        <p style="margin-top:18px">Lockfiles and minified files are hidden by default, so they don't bury the real changes. The header says how many are hidden, and clicking it shows them.</p>
+      </section>
+
+      <section id="cli">
+        <span class="win">For your agent</span>
+        <h2>Give your agent the CLI</h2>
+        <p>Every action your agent needs is a plain command, and most take <code>--json</code>. Any agent that can run a shell can use revu. Paste this into your <code>AGENTS.md</code> or <code>CLAUDE.md</code>:</p>
+        <div class="snippet">
+<pre class="term" id="agents-md"><span class="c">## Review comments</span>
+Before finishing work on a branch, run `revu comments --json`.
+Each open comment is something the human found confusing or concerning.
+Fix the code, or answer with:
+  revu comment reply &lt;id&gt; --agent &lt;your-name&gt; -m "…"
+Don't resolve comments yourself: the human resolves them.</pre>
+          <button class="copy" type="button" data-copy-from="agents-md">Copy</button>
+        </div>
+        <p style="margin-top:18px">From then on, the agent checks your comments before it calls a branch done. Each entry in the JSON includes the code you pointed at, whether it is still <code>exact</code>, has <code>moved</code>, or is <code>outdated</code>, and which commits wrote those lines.</p>
+      </section>
+
+      <section id="commands">
+        <h2>All commands</h2>
+        <p>Add <code>--base main</code> (and optionally <code>--head</code>) to review a branch, and <code>-C &lt;dir&gt;</code> to run from elsewhere. Without them, commands act on your pending changes.</p>
+        <div class="tablewrap"><table class="cmds">
+          <tr><th>Command</th><th>What it does</th></tr>
+          <tr><td><code>revu files</code></td><td>Changed files with added and removed line counts. <code>--json</code> available.</td></tr>
+          <tr><td><code>revu diff [path]</code></td><td>The diff, with a gutter naming which commit wrote each added line. <code>--commit &lt;sha&gt;</code> shows one commit.</td></tr>
+          <tr><td><code>revu log</code></td><td>Branch commits, whether a human or an agent wrote them, and lines each contributed.</td></tr>
+          <tr><td><code>revu why path:line</code></td><td>Which commit last wrote a line.</td></tr>
+          <tr><td><code>revu history path:a-b</code></td><td>Every commit that shaped a line range, oldest first.</td></tr>
+          <tr><td><code>revu comments</code></td><td>Open comments, each with its code and commit. <code>--status open|resolved|all</code>, <code>--context N</code>, <code>--json</code>.</td></tr>
+          <tr><td><code>revu comment add path:line</code></td><td>Add a comment with <code>-m</code>. <code>--kind confusion|question|concern|note</code>, <code>--agent &lt;name&gt;</code> to post as an agent, <code>--old</code> for a removed line.</td></tr>
+          <tr><td><code>revu comment reply &lt;id&gt;</code></td><td>Answer a comment: <code>--agent &lt;name&gt; -m "…"</code>.</td></tr>
+          <tr><td><code>revu comment show &lt;id&gt;</code></td><td>One comment in full.</td></tr>
+          <tr><td><code>revu comment resolve &lt;id&gt;</code></td><td>Mark resolved, or <code>--reopen</code>. This one is yours.</td></tr>
+          <tr><td><code>revu comment delete &lt;id&gt;</code></td><td>Remove a comment.</td></tr>
+          <tr><td><code>revu tour list | prompt | import | show</code></td><td>Write and read tours. <code>--name</code> picks one; <code>import -</code> reads JSON from stdin.</td></tr>
+        </table></div>
+        <p style="margin-top:18px">The complete reference, including every viewer setting, is in the <a href="https://github.com/masonkmeyer/revu#readme">README</a>.</p>
+      </section>
+
+      <section id="help">
+        <h2>Troubleshooting</h2>
+        <h3 style="font-size:1.1rem;margin-top:24px">Homebrew won't load the formula</h3>
+        <p>Run <code>brew trust masonkmeyer/revu</code>, then install again. Newer Homebrew versions require trusting third-party taps.</p>
+        <h3 style="font-size:1.1rem;margin-top:24px">My comment says <code>moved</code> or <code>outdated</code></h3>
+        <p>Each comment stores the code it points at. If the branch changes, revu looks for that code again: <code>moved</code> means it found it somewhere else, and <code>outdated</code> means it changed enough that the comment may no longer apply.</p>
+        <h3 style="font-size:1.1rem;margin-top:24px">The agent can't see my comment</h3>
+        <p>Check that both sides used the same <code>--base</code>. Comments belong to the review they were made in, so <code>revu comments</code> with a different selection shows a different set.</p>
+        <h3 style="font-size:1.1rem;margin-top:24px">Where is everything stored?</h3>
+        <p>Inside <code>.git/revu/</code>, so it never shows in <code>git status</code> and can't be committed by accident. Settings live in <code>~/.config/revu/settings.json</code>.</p>
+        <h3 style="font-size:1.1rem;margin-top:24px">Building from source fails at link time</h3>
+        <p>GPUI needs full Xcode, not just the command line tools. If you just installed it, accept the license once: <code>sudo xcodebuild -license accept</code>.</p>
+      </section>
+    </article>
+    </main>
+  </div>
+
+  <footer>
+    <span>MIT licensed. Copyright © 2026 Mason Meyer.</span>
+    <span><a href="../">Back to the overview</a> · <a href="https://github.com/masonkmeyer/revu">Source</a></span>
+  </footer>
+</div>
+
+<pre id="agent-setup" hidden>Install revu with `brew install masonkmeyer/revu/revu`. Then add this to my AGENTS.md (or CLAUDE.md):
+
+## Review comments
+Before finishing work on a branch, run `revu comments --json`.
+Each open comment is something the human found confusing or concerning.
+Fix the code, or answer with:
+  revu comment reply &lt;id&gt; --agent &lt;your-name&gt; -m "…"
+Don't resolve comments yourself: the human resolves them.</pre>
+<div class="sr" id="live" role="status" aria-live="polite"></div>
+<script src="../site.js"></script>
+</body>
+</html>
